@@ -45,21 +45,17 @@ from lib.project import deleted_projects, project_trash
 from lib.project.asset_derivatives import derivative_artifact_key
 from lib.project.project_manager import ProjectManager
 from lib.project.project_migration_report import load_migration_report
-from lib.project.project_migrations.legacy_audio import legacy_audio_basis
-from lib.project.project_migrations.runner import migrate_project_dir
-from lib.project.project_migrations.v7_to_v8_artifact_manifest import migrate_v7_to_v8
 from lib.project.project_schema import CURRENT_PROJECT_SCHEMA_VERSION
 from lib.script import script_review
 from lib.script.grid.models import GridGeneration
-from lib.speech.narration_delivery import TtsSynthesisSettings
+from lib.speech.narration_delivery import TtsSynthesisSettings, build_narration_audio_basis_from_canonical_text
 from server.services.project import project_archive as project_archive_module
 from server.services.project.project_archive import (
     ARCHIVE_MANIFEST_NAME,
     ProjectArchiveService,
     ProjectArchiveValidationError,
 )
-from tests.factories import wav_bytes
-from tests.legacy_project_shapes import use_legacy_history, write_legacy_named_reference_bases_project
+from tests.factories import activate_project_manifest, wav_bytes
 
 
 class _RetireRecorder:
@@ -78,14 +74,8 @@ class _RetireRecorder:
 
 
 def _activate_artifact_manifest(project_dir: Path) -> None:
-    """跑 Artifact Manifest 引入那一步的迁移，再把项目补到当前 schema。
-
-    manifest 由 v7→v8 生成，而按 manifest 判定产物新旧的入口要求项目已在当前 schema 上，
-    故两步必须成对——只跑前者会让项目停在中途版本、解析器直接拒绝服务。
-    """
-    use_legacy_history(project_dir)
-    migrate_v7_to_v8(project_dir)
-    migrate_project_dir(project_dir)
+    """激活当前 schema（v22）测试项目的产物清单与 SQLite 版本历史。"""
+    activate_project_manifest(project_dir)
 
 
 def _write_text(path: Path, content: str) -> None:
@@ -508,7 +498,7 @@ class TestProjectArchiveService:
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         (project_dir / MANIFEST_FILENAME).unlink(missing_ok=True)
         _activate_artifact_manifest(project_dir)
@@ -564,7 +554,7 @@ class TestProjectArchiveService:
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
 
@@ -607,7 +597,7 @@ class TestProjectArchiveService:
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
         key = ArtifactKey.episode_script(1)
@@ -659,7 +649,7 @@ class TestProjectArchiveService:
         project_dir = _create_project(pm)
         _write_bytes(project_dir / "characters" / "Hero.png", b"\x89PNG\r\n\x1a\nIHDR\r\n")
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
         key = ArtifactKey.asset_sheet("character", "Hero")
@@ -707,7 +697,7 @@ class TestProjectArchiveService:
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
 
@@ -742,7 +732,7 @@ class TestProjectArchiveService:
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _write_text(project_dir / "source" / "episode_1.txt", "原文")
         script_plan_path = project_dir / "drafts" / "episode_1" / "script_plan_segments.json"
@@ -791,7 +781,7 @@ class TestProjectArchiveService:
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         project["grid_storyboard"] = True
         _write_json(project_dir / "project.json", project)
         grid = GridGeneration.create(
@@ -830,10 +820,12 @@ class TestProjectArchiveService:
         }
 
     def test_export_retries_when_formal_bytes_and_manifest_change_during_snapshot(self, tmp_path, monkeypatch):
+        import server.services.project.archive.export_pipeline as export_pipeline_module
+
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
 
@@ -841,29 +833,29 @@ class TestProjectArchiveService:
         artifact_path = project_dir / "characters" / "Hero.png"
         adapter = ProjectArtifactManifestAdapter(project_dir)
         service = ProjectArchiveService(pm)
-        original_copy = service._copy_visible_tree
-        copy_count = 0
+        original_copystat = export_pipeline_module.shutil.copystat
+        hero_copy_count = 0
 
-        def _copy_then_commit(source_dir: Path, target_dir: Path) -> tuple[tuple[str, str], ...]:
-            nonlocal copy_count
-            copy_count += 1
-            copied = original_copy(source_dir, target_dir)
-            if copy_count == 1:
-                artifact_path.write_bytes(b"new-formal-bytes")
-                adapter.put_entry(
-                    key,
-                    ArtifactManifestEntry(
-                        artifact_path="characters/Hero.png",
-                        basis_digest=f"sha256-v1:{'f' * 64}",
-                    ),
-                )
-            return copied
+        def _copystat_then_commit(src, dst, *, follow_symlinks=True):
+            nonlocal hero_copy_count
+            original_copystat(src, dst, follow_symlinks=follow_symlinks)
+            if Path(src) == artifact_path:
+                hero_copy_count += 1
+                if hero_copy_count == 1:
+                    artifact_path.write_bytes(b"new-formal-bytes")
+                    adapter.put_entry(
+                        key,
+                        ArtifactManifestEntry(
+                            artifact_path="characters/Hero.png",
+                            basis_digest=f"sha256-v1:{'f' * 64}",
+                        ),
+                    )
 
-        monkeypatch.setattr(service, "_copy_visible_tree", _copy_then_commit)
+        monkeypatch.setattr(export_pipeline_module.shutil, "copystat", _copystat_then_commit)
 
         archive_path, _ = service.export_project("demo")
 
-        assert copy_count == 2
+        assert hero_copy_count == 2
         with zipfile.ZipFile(archive_path) as archive:
             assert archive.read("demo/characters/Hero.png") == b"new-formal-bytes"
             archive_manifest = json.loads(archive.read(f"demo/{ARCHIVE_MANIFEST_NAME}"))
@@ -874,10 +866,12 @@ class TestProjectArchiveService:
         }
 
     def test_export_waits_for_a_formal_commit_before_snapshotting(self, tmp_path, monkeypatch):
+        import server.services.project.archive.export_pipeline as export_pipeline_module
+
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
 
@@ -892,12 +886,12 @@ class TestProjectArchiveService:
         failures: list[BaseException] = []
         archive_result: list[Path] = []
 
-        original_copy = service._copy_visible_tree
+        original_copystat = export_pipeline_module.shutil.copystat
 
-        def _observe_copy(source_dir: Path, target_dir: Path) -> tuple[tuple[str, str], ...]:
+        def _observe_copystat(src, dst, *, follow_symlinks=True):
             if formal_midpoint.is_set() and not release_formal_commit.is_set():
                 copied_while_formal_commit_was_open.set()
-            return original_copy(source_dir, target_dir)
+            return original_copystat(src, dst, follow_symlinks=follow_symlinks)
 
         def _formal_commit() -> None:
             try:
@@ -925,7 +919,7 @@ class TestProjectArchiveService:
             except BaseException as exc:  # pragma: no cover - asserted through the parent thread
                 failures.append(exc)
 
-        monkeypatch.setattr(service, "_copy_visible_tree", _observe_copy)
+        monkeypatch.setattr(export_pipeline_module.shutil, "copystat", _observe_copystat)
         writer = Thread(target=_formal_commit)
         exporter = Thread(target=_export)
         writer.start()
@@ -950,26 +944,29 @@ class TestProjectArchiveService:
         }
 
     def test_export_retries_when_a_visible_file_disappears_during_copy(self, tmp_path, monkeypatch):
+        import server.services.project.archive.export_pipeline as export_pipeline_module
+
         pm = ProjectManager(tmp_path / "projects")
-        _create_project(pm)
+        project_dir = _create_project(pm)
+        hero_path = project_dir / "characters" / "Hero.png"
         service = ProjectArchiveService(pm)
-        original_copy = service._copy_visible_tree
-        copy_count = 0
+        original_copystat = export_pipeline_module.shutil.copystat
+        hero_copy_count = 0
 
-        def _interrupt_first_copy(source_dir: Path, target_dir: Path) -> tuple[tuple[str, str], ...]:
-            nonlocal copy_count
-            copy_count += 1
-            if copy_count == 1:
-                target_dir.mkdir(parents=True)
-                (target_dir / "partial.txt").write_text("partial", encoding="utf-8")
-                raise FileNotFoundError("formal file changed during copy")
-            return original_copy(source_dir, target_dir)
+        def _interrupt_first_copy(src, dst, *, follow_symlinks=True):
+            nonlocal hero_copy_count
+            if Path(src) == hero_path:
+                hero_copy_count += 1
+                if hero_copy_count == 1:
+                    (Path(dst).parent.parent / "partial.txt").write_text("partial", encoding="utf-8")
+                    raise FileNotFoundError("formal file changed during copy")
+            return original_copystat(src, dst, follow_symlinks=follow_symlinks)
 
-        monkeypatch.setattr(service, "_copy_visible_tree", _interrupt_first_copy)
+        monkeypatch.setattr(export_pipeline_module.shutil, "copystat", _interrupt_first_copy)
 
         archive_path, _ = service.export_project("demo")
 
-        assert copy_count == 2
+        assert hero_copy_count == 2
         with zipfile.ZipFile(archive_path) as archive:
             assert "demo/partial.txt" not in archive.namelist()
 
@@ -1023,7 +1020,7 @@ class TestProjectArchiveService:
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
 
@@ -1075,7 +1072,7 @@ class TestProjectArchiveService:
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
         project["characters"][" Hero "] = project["characters"].pop("Hero")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
         key = ArtifactKey.asset_sheet("character", "Hero")
@@ -1094,10 +1091,13 @@ class TestProjectArchiveService:
         assert ProjectArtifactManifestAdapter(imported_dir).get_entry(key) is None
 
     def test_asset_delete_manifest_failure_restores_exact_project_and_claim(self, tmp_path, monkeypatch):
+        import lib.artifacts.manifest_storage as manifest_storage_module
+        from lib.artifacts.artifact_manifest import ArtifactManifestError
+
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
         project_file = project_dir / "project.json"
@@ -1105,19 +1105,22 @@ class TestProjectArchiveService:
         before_project = project_file.read_bytes()
         before_entry = ProjectArtifactManifestAdapter(project_dir).get_entry(key)
         assert before_entry is not None
-        original_delete = ProjectArtifactManifestAdapter.delete_entry
+        original_replace = manifest_storage_module.os.replace
+        failed_once = False
 
-        def _delete_then_fail(self, candidate):
-            changed = original_delete(self, candidate)
-            if candidate == key:
-                raise RuntimeError("manifest delete failed")
-            return changed
+        def _replace_manifest_then_fail(src, dst, **kwargs):
+            nonlocal failed_once
+            original_replace(src, dst, **kwargs)
+            if not failed_once and Path(dst).name == MANIFEST_FILENAME:
+                failed_once = True
+                raise OSError("manifest delete failed")
 
-        monkeypatch.setattr(ProjectArtifactManifestAdapter, "delete_entry", _delete_then_fail)
+        monkeypatch.setattr(manifest_storage_module.os, "replace", _replace_manifest_then_fail)
 
-        with pytest.raises(RuntimeError, match="manifest delete failed"):
+        with pytest.raises(ArtifactManifestError, match="manifest delete failed"):
             pm.delete_asset("demo", "characters", "Hero")
 
+        assert failed_once is True
         assert project_file.read_bytes() == before_project
         assert ProjectArtifactManifestAdapter(project_dir).get_entry(key) == before_entry
 
@@ -1125,7 +1128,7 @@ class TestProjectArchiveService:
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
         project = pm.load_project("demo")
-        project["schema_version"] = 7
+        project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
 
@@ -1150,36 +1153,6 @@ class TestProjectArchiveService:
             is ArtifactStatus.MISSING
         )
 
-    def test_unmigrated_export_omits_the_envelope_so_import_backfills(self, tmp_path):
-        """未进入清单体系的项目导出成不带信封的归档，导入侧照常迁移并自证补录。
-
-        它的清单必然为空，而空信封在导入端与「这个项目一件产物都没有」不可区分：
-        照保真路径落一份空清单，全部已生成产物会一次判 missing。
-        """
-
-        pm = ProjectManager(tmp_path / "projects")
-        project_dir = _create_project(pm)
-        project = pm.load_project("demo")
-        project["schema_version"] = 7
-        _write_json(project_dir / "project.json", project)
-        (project_dir / MANIFEST_FILENAME).unlink(missing_ok=True)
-
-        archive_path, _ = ProjectArchiveService(pm).export_project("demo")
-        with zipfile.ZipFile(archive_path) as archive:
-            archive_manifest = json.loads(archive.read(f"demo/{ARCHIVE_MANIFEST_NAME}"))
-            assert "artifact_manifest" not in archive_manifest
-        shutil.rmtree(project_dir)
-
-        ProjectArchiveService(pm).import_project_archive(archive_path, uploaded_filename="demo.zip")
-
-        imported_dir = pm.get_project_path("demo")
-        key = ArtifactKey.asset_sheet("character", "Hero")
-        assert ProjectArtifactManifestAdapter(imported_dir).get_entry(key) is not None
-        assert (
-            ArtifactCurrencyResolver(imported_dir).compare(key, artifact_path="characters/Hero.png").status
-            is ArtifactStatus.CURRENT
-        )
-
     def test_current_export_keeps_selected_typed_snapshot_for_import_activation(self, tmp_path):
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
@@ -1191,7 +1164,7 @@ class TestProjectArchiveService:
         audio = project_dir / "audio" / "segment_E1S01.wav"
         _write_bytes(audio, b"typed-audio")
         settings = TtsSynthesisSettings("dashscope", "qwen3-tts-flash", "Cherry", None)
-        descriptor = ArtifactBasisDescriptor.from_basis(legacy_audio_basis("原文", settings))
+        descriptor = ArtifactBasisDescriptor.from_basis(build_narration_audio_basis_from_canonical_text("原文"))
         manager = VersionManager(project_dir)
         selected_version = manager.add_version(
             "audio",
@@ -1213,9 +1186,6 @@ class TestProjectArchiveService:
         )
         selected_snapshot = record["file"]
 
-        project = pm.load_project("demo")
-        project["schema_version"] = 7
-        _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
         key = ArtifactKey.episode_audio(1, "E1S01").encode()
         startup_manifest = json.loads((project_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
@@ -1256,7 +1226,7 @@ class TestProjectArchiveService:
         audio = project_dir / "audio" / "segment_E1S01.wav"
         _write_bytes(audio, b"typed-audio")
         settings = TtsSynthesisSettings("dashscope", "qwen3-tts-flash", "Cherry", None)
-        descriptor = ArtifactBasisDescriptor.from_basis(legacy_audio_basis("原文", settings))
+        descriptor = ArtifactBasisDescriptor.from_basis(build_narration_audio_basis_from_canonical_text("原文"))
         VersionManager(project_dir).add_version(
             "audio",
             "E1S01",
@@ -1272,9 +1242,6 @@ class TestProjectArchiveService:
             tts_speed=settings.speed,
             tts_basis_digest=descriptor.digest,
         )
-        project = pm.load_project("demo")
-        project["schema_version"] = 7
-        _write_json(project_dir / "project.json", project)
         _activate_artifact_manifest(project_dir)
         key = ArtifactKey.episode_audio(1, "E1S01")
         frozen = ProjectArtifactManifestAdapter(project_dir).get_entry(key)
@@ -1317,46 +1284,6 @@ class TestProjectArchiveService:
 
         assert any(item.code == "artifact_activation_failed" for item in exc_info.value.diagnostics.blocking)
 
-    def test_import_reports_migration_failure_with_its_reason(self, tmp_path):
-        pm = ProjectManager(tmp_path / "projects")
-        project_dir = _create_project(pm)
-        project = pm.load_project("demo")
-        project["schema_version"] = 7
-        _write_json(project_dir / "project.json", project)
-        (project_dir / "scripts" / "episode_1.json").write_text("{", encoding="utf-8")
-        archive_path = tmp_path / "broken-v7.zip"
-        _make_manual_zip(project_dir, archive_path)
-        shutil.rmtree(project_dir)
-
-        with pytest.raises(ProjectArchiveValidationError) as exc_info:
-            ProjectArchiveService(pm).import_project_archive(archive_path, uploaded_filename="broken-v7.zip")
-
-        assert exc_info.value.status_code == 400
-        [failure] = [item for item in exc_info.value.diagnostics.blocking if item.code == "project_migration_failed"]
-        assert failure.message.params["reason"]
-        assert failure.location is not None
-        assert "scripts/episode_1.json" in failure.location
-        assert pm.list_projects() == []
-
-    def test_import_reports_migration_failure_outside_activation_with_its_reason(self, tmp_path):
-        """链上任一步出错都带原因拒绝导入，不再是没有原因的服务端错误。"""
-        pm = ProjectManager(tmp_path / "projects")
-        project_dir = _create_project(pm)
-        project = pm.load_project("demo")
-        project["schema_version"] = 9
-        _write_json(project_dir / "project.json", project)
-        (project_dir / "scripts" / "episode_1.json").write_text("{", encoding="utf-8")
-        archive_path = tmp_path / "broken-v9.zip"
-        _make_manual_zip(project_dir, archive_path)
-        shutil.rmtree(project_dir)
-
-        with pytest.raises(ProjectArchiveValidationError) as exc_info:
-            ProjectArchiveService(pm).import_project_archive(archive_path, uploaded_filename="broken-v9.zip")
-
-        assert exc_info.value.status_code == 400
-        rendered = exc_info.value.render_errors()
-        assert any("无法升级到当前版本" in error for error in rendered)
-
     def test_import_manual_zip_without_manifest(self, tmp_path):
         pm = ProjectManager(tmp_path / "projects")
         project_dir = _create_project(pm)
@@ -1374,170 +1301,6 @@ class TestProjectArchiveService:
         assert result.project["title"] == "Demo"
         assert result.project_name != "demo"
         assert (pm.get_project_path(result.project_name) / "project.json").exists()
-
-    def test_import_preserves_borrowed_asset_bytes_when_canonical_files_exist(self, tmp_path):
-        pm = ProjectManager(tmp_path / "projects")
-        project_dir = _create_project(pm)
-        project = pm.load_project("demo")
-        project["schema_version"] = 18
-        project["characters"] = {
-            "Alice": {"description": "Alice", "character_sheet": "characters/Alice.png"},
-            "Bob": {
-                "description": "Bob",
-                "character_sheet": "characters/Alice.png",
-                "reference_image": "characters/Bob.png",
-            },
-        }
-        _write_bytes(project_dir / "characters/Alice.png", b"alice-sheet")
-        _write_bytes(project_dir / "characters/Bob.png", b"bob-reference")
-        _write_json(project_dir / "project.json", project)
-        archive_path = tmp_path / "borrowed.zip"
-        _make_manual_zip(project_dir, archive_path)
-        target = ProjectManager(tmp_path / "imported")
-
-        result = ProjectArchiveService(target).import_project_archive(
-            archive_path, uploaded_filename="borrowed.zip", confirm_report=True
-        )
-
-        imported_dir = target.get_project_path(result.project_name)
-        bob = result.project["characters"]["Bob"]
-        assert (imported_dir / bob["character_sheet"]).read_bytes() == b"alice-sheet"
-        assert (imported_dir / bob["reference_image"]).read_bytes() == b"bob-reference"
-
-    @pytest.mark.parametrize("path_state", ["collision", "canonical", "missing_canonical", "missing_source"])
-    def test_import_preserves_asset_and_script_media_content(self, tmp_path, path_state):
-        pm = ProjectManager(tmp_path / "projects")
-        project_dir = _create_project(pm)
-        project = pm.load_project("demo")
-        project["schema_version"] = 18
-        project["scenes"] = {"Temple": {"description": "Temple"}}
-        script = _build_episode_payload()
-        assets = script["segments"][0]["generated_assets"]
-        fields = [
-            (project["characters"]["Hero"], "character_sheet", "characters/Hero.png"),
-            (project["characters"]["Hero"], "reference_image", "characters/refs/Hero.png"),
-            (project["characters"]["Hero"], "reference_audio", "characters/refs_audio/Hero.wav"),
-            (project["scenes"]["Temple"], "scene_sheet", "scenes/Temple.png"),
-            (project["props"]["Key"], "prop_sheet", "props/Key.png"),
-            (assets, "storyboard_image", "storyboards/scene_E1S01.png"),
-            (assets, "video_clip", "videos/scene_E1S01.mp4"),
-            (assets, "narration_audio", "audio/segment_E1S01.wav"),
-        ]
-        expected = {}
-        for payload, field, canonical in fields:
-            source = f"borrowed/{field}{Path(canonical).suffix}"
-            expected[field] = f"original-{field}".encode()
-            payload[field] = canonical if path_state == "canonical" else source
-            if path_state != "missing_source":
-                _write_bytes(project_dir / payload[field], expected[field])
-            if path_state != "missing_canonical":
-                _write_bytes(
-                    project_dir / canonical,
-                    b"different-canonical" if path_state == "collision" else expected[field],
-                )
-            elif (project_dir / canonical).exists():
-                (project_dir / canonical).unlink()
-        project["style_image"] = "borrowed/style.png"
-        _write_bytes(project_dir / "borrowed/style.png", b"original-style")
-        _write_json(project_dir / "project.json", project)
-        _write_json(project_dir / "scripts/episode_1.json", script)
-        archive_path = tmp_path / "media.zip"
-        _make_manual_zip(project_dir, archive_path)
-        target = ProjectManager(tmp_path / "imported")
-
-        result = ProjectArchiveService(target).import_project_archive(
-            archive_path, uploaded_filename="media.zip", confirm_report=True
-        )
-
-        imported_dir = target.get_project_path(result.project_name)
-        imported_script = json.loads((imported_dir / "scripts/episode_1.json").read_text(encoding="utf-8"))
-        project = result.project
-        imported_fields = {
-            **project["characters"]["Hero"],
-            **project["scenes"]["Temple"],
-            **project["props"]["Key"],
-            **imported_script["segments"][0]["generated_assets"],
-        }
-        for field, content in expected.items():
-            assert (imported_dir / imported_fields[field]).read_bytes() == content, field
-        assert (imported_dir / project["style_image"]).read_bytes() == b"original-style"
-
-    @pytest.mark.parametrize("schema_version", [0, 1])
-    def test_import_minimal_legacy_archive_has_no_backup_warnings(self, tmp_path, schema_version):
-        pm = ProjectManager(tmp_path / "projects")
-        archive_path = tmp_path / "legacy.zip"
-        with zipfile.ZipFile(archive_path, "w") as archive:
-            archive.writestr(
-                "project.json",
-                json.dumps({"schema_version": schema_version, "title": "Demo", "content_mode": "narration"}),
-            )
-
-        result = ProjectArchiveService(pm).import_project_archive(archive_path, uploaded_filename="legacy.zip")
-
-        assert result.project["schema_version"] == CURRENT_PROJECT_SCHEMA_VERSION
-        assert list(pm.get_project_path(result.project_name).glob("project.json.bak.v*"))
-        assert not any(warning.key == "val_unrecognized_entry" for warning in result.warnings)
-
-    def test_import_legacy_v1_archive_runs_migration(self, tmp_path):
-        """启动后导入的旧归档（schema_version=1 + legacy image_backend）在导入入口走完整迁移链。"""
-        import json as _json
-
-        pm = ProjectManager(tmp_path / "projects")
-        project_dir = _create_project(pm)
-        service = ProjectArchiveService(pm)
-
-        pj = project_dir / "project.json"
-        data = _json.loads(pj.read_text(encoding="utf-8"))
-        data["schema_version"] = 1
-        data["image_backend"] = "vertex/imagen-3"
-        data.pop("image_provider_t2i", None)
-        data.pop("image_provider_i2i", None)
-        pj.write_text(_json.dumps(data, ensure_ascii=False), encoding="utf-8")
-
-        archive_path = tmp_path / "legacy.zip"
-        _make_manual_zip(project_dir, archive_path)
-        shutil.rmtree(project_dir)
-
-        result = service.import_project_archive(archive_path, uploaded_filename="legacy.zip")
-
-        from lib.project.project_migrations import CURRENT_SCHEMA_VERSION
-
-        installed = _json.loads((pm.get_project_path(result.project_name) / "project.json").read_text(encoding="utf-8"))
-        assert installed["schema_version"] == CURRENT_SCHEMA_VERSION
-        assert installed["image_provider_t2i"] == "gemini-vertex/imagen-3"
-        assert installed["image_provider_i2i"] == "gemini-vertex/imagen-3"
-        assert "image_backend" not in installed
-
-    def test_import_v5_archive_migrates_conflicting_asset_namespace(self, tmp_path):
-        pm = ProjectManager(tmp_path / "projects")
-        project_dir = _create_project(pm)
-        service = ProjectArchiveService(pm)
-
-        project_file = project_dir / "project.json"
-        project = json.loads(project_file.read_text(encoding="utf-8"))
-        project["schema_version"] = 5
-        project["scenes"] = {"Hero": {"description": "same-named scene", "scene_sheet": "scenes/Hero.png"}}
-        project_file.write_text(json.dumps(project, ensure_ascii=False), encoding="utf-8")
-        _write_bytes(project_dir / "scenes" / "Hero.png", b"scene")
-        script_file = project_dir / "scripts" / "episode_1.json"
-        script = json.loads(script_file.read_text(encoding="utf-8"))
-        script["segments"][0]["scenes"] = ["Hero"]
-        script_file.write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
-
-        archive_path = tmp_path / "v5-conflict.zip"
-        _make_manual_zip(project_dir, archive_path)
-        shutil.rmtree(project_dir)
-
-        result = service.import_project_archive(archive_path, uploaded_filename="v5-conflict.zip")
-
-        installed_dir = pm.get_project_path(result.project_name)
-        installed = json.loads((installed_dir / "project.json").read_text(encoding="utf-8"))
-        migrated_script = json.loads((installed_dir / "scripts" / "episode_1.json").read_text(encoding="utf-8"))
-        assert installed["schema_version"] == CURRENT_PROJECT_SCHEMA_VERSION
-        assert list(installed["characters"]) == ["Hero"]
-        assert list(installed["scenes"]) == ["Hero_scene"]
-        assert migrated_script["segments"][0]["scenes"] == ["Hero_scene"]
-        assert (installed_dir / "scenes" / "Hero_scene.png").is_file()
 
     def test_import_rejects_missing_project_json(self, tmp_path):
         pm = ProjectManager(tmp_path / "projects")
@@ -2024,6 +1787,8 @@ class TestProjectArchiveService:
 
     def test_import_overwrite_rolls_back_on_profile_sync_failure(self, tmp_path, monkeypatch):
         """sync_agent_profile 失败时现有项目原样保留，它的记录也不收尾。"""
+        from lib.agent.profile_manifest import ProfileMissingError
+
         pm = ProjectManager(tmp_path / "projects")
         _create_project(pm, style="Fresh")
         retire = _RetireRecorder()
@@ -2034,12 +1799,9 @@ class TestProjectArchiveService:
         project["style"] = "Stale"
         pm.save_project("demo", project)
 
-        def boom(self_pm, target_dir, **kwargs):
-            raise RuntimeError("profile sync failed")
+        monkeypatch.setenv("ARCREEL_PROFILE_DIR", str(tmp_path / "missing-profile"))
 
-        monkeypatch.setattr(ProjectManager, "sync_agent_profile", boom)
-
-        with pytest.raises(RuntimeError, match="profile sync failed"):
+        with pytest.raises(ProfileMissingError):
             service.import_project_archive(
                 archive_path,
                 uploaded_filename="demo.zip",
@@ -2079,14 +1841,12 @@ class TestProjectArchiveService:
         """create_project 内 sync_agent_profile 失败必须 rmtree 残缺 project_dir，
         否则同名重试撞 FileExistsError。
         """
+        from lib.agent.profile_manifest import ProfileMissingError
+
         pm = ProjectManager(tmp_path / "projects")
+        monkeypatch.setenv("ARCREEL_PROFILE_DIR", str(tmp_path / "missing-profile"))
 
-        def boom(self_pm, target_dir, **kwargs):
-            raise RuntimeError("profile sync failed")
-
-        monkeypatch.setattr(ProjectManager, "sync_agent_profile", boom)
-
-        with pytest.raises(RuntimeError, match="profile sync failed"):
+        with pytest.raises(ProfileMissingError):
             pm.create_project("ghost")
 
         monkeypatch.undo()
@@ -2624,33 +2384,6 @@ class TestArchiveDiagnosticsLocalization:
         assert any("notes.txt" in message and re.search(r"[一-鿿]", message) for message in messages)
 
 
-def test_an_archive_exported_at_schema_18_keeps_storyboards_and_grids_current_after_import(tmp_path):
-    """信封里的 claim 与原地升级一样经迁移链平移：v18→v19 改了分镜图与宫格的依据口径，导入后它们仍是 current。"""
-    source = ProjectManager(tmp_path / "source")
-    write_legacy_named_reference_bases_project(source.projects_dir, name="demo")
-    with pytest.MonkeyPatch.context() as exporter:
-        exporter.setattr(project_archive_module, "project_schema_is_current", lambda _project: True)
-        archive_path, _ = ProjectArchiveService(source).export_project("demo")
-    with zipfile.ZipFile(archive_path) as archive:
-        assert "artifact_manifest" in json.loads(archive.read(f"demo/{ARCHIVE_MANIFEST_NAME}"))
-    target = ProjectManager(tmp_path / "target")
-
-    ProjectArchiveService(target).import_project_archive(
-        archive_path, uploaded_filename="demo.zip", confirm_report=True
-    )
-
-    project_dir = target.get_project_path("demo")
-    entries = ProjectArtifactManifestAdapter(project_dir).snapshot_entries()
-    resolver = ArtifactCurrencyResolver(project_dir)
-    for key in (
-        ArtifactKey.episode_grid(1, "grid_123456789abc"),
-        ArtifactKey.episode_storyboard(1, "E1S01"),
-        ArtifactKey.episode_storyboard(1, "E1S02"),
-        ArtifactKey.episode_storyboard(1, "E1S03"),
-    ):
-        assert resolver.compare(key, artifact_path=entries[key].artifact_path).status is ArtifactStatus.CURRENT
-
-
 def test_claims_the_migration_chain_rekeys_keep_their_archived_content_digests(tmp_path):
     """迁移给 claim 换键并搬图（依据摘要与字节不变）时，新键沿用信封里旧键的内容摘要；同字节的两条各自沿用。
 
@@ -2729,3 +2462,19 @@ def test_export_snapshot_rejects_concurrent_sqlite_history_mutation(tmp_path: Pa
     with pytest.raises(ArtifactManifestError, match="project changed repeatedly"):
         service.export_project("demo", scope="full")
     assert counter["n"] == 3
+
+
+def test_import_rejects_case_colliding_project_json_variants_before_extraction(tmp_path: Path) -> None:
+    """大小写冲突的 project.json 与 PROJECT.JSON 必须在预检阶段拒绝，防止大小写不敏感卷绕过版本校验。"""
+    pm = ProjectManager(tmp_path / "projects")
+    service = ProjectArchiveService(pm)
+    archive_path = tmp_path / "case-collision.zip"
+    with zipfile.ZipFile(archive_path, "w") as zf:
+        zf.writestr("demo/project.json", json.dumps({"schema_version": CURRENT_PROJECT_SCHEMA_VERSION, "title": "v22"}))
+        zf.writestr("demo/PROJECT.JSON", json.dumps({"schema_version": 21, "title": "v21"}))
+
+    with pytest.raises(ProjectArchiveValidationError) as exc_info:
+        service.import_project_archive(archive_path, uploaded_filename="case-collision.zip")
+
+    assert any(err.key == "arch_multiple_project_json" for err in exc_info.value.errors)
+    assert pm.list_projects() == []

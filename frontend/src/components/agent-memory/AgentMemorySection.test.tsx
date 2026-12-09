@@ -9,7 +9,7 @@ import { AgentMemorySection } from "@/components/agent-memory/AgentMemorySection
 import { LeaveGuardProvider } from "@/components/shared/edit-unit/LeaveGuard";
 import { createDeferred } from "@/test/deferred";
 import { useAppStore } from "@/stores/app-store";
-import type { AgentMemoryOverview } from "@/types/agent-memory";
+import type { AgentMemoryOverview } from "@/types/agent/agent-memory";
 import { memoryEntries, resolveWikiLinkTarget } from "./memory-files";
 
 const USER = { level: "user" } as const;
@@ -315,13 +315,6 @@ describe("AgentMemorySection", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("网络错误");
     fireEvent.click(screen.getByRole("button", { name: "重试" }));
     expect(await screen.findByRole("textbox", { name: "MEMORY.md" })).toBeInTheDocument();
-  });
-
-  it("记忆原文用等宽字体编辑", async () => {
-    vi.spyOn(API, "getAgentMemory").mockResolvedValue(overview());
-    renderSection();
-
-    expect(await screen.findByRole("textbox", { name: "MEMORY.md" })).toHaveClass("font-mono");
   });
 
   it("支持 LLM Wiki index.md、log.md、可点击 [[wiki-links]] 跳转与实时检索", async () => {

@@ -19,13 +19,9 @@ from lib.project.project_schema import CURRENT_PROJECT_SCHEMA_VERSION
 from lib.script import script_review
 from server.agent_toolset.envelope import json_value
 from server.agent_toolset.orientation import GET_MODEL_CAPABILITIES
-from server.text_generation import TextGenerationRequest, _parse_normalized_content
-from server.tool_runtime import (
-    GenerateScriptPlanRequest,
-    TextGenerationResult,
-    ToolRequest,
-    generate_script_plan,
-)
+from server.services.episodes.script_authoring import GenerateScriptPlanRequest, generate_script_plan
+from server.services.runtime import ToolRequest
+from server.text_generation import TextGenerationRequest, TextGenerationResult, _parse_normalized_content
 from tests.factories import make_video_request_facts, seed_endpoint_fixed_video_model
 from tests.fakes import FakeTextGenerator, use_text_generator
 from tests.integration.server.agent_tool_support import (
@@ -55,7 +51,7 @@ async def test_get_image_capabilities_reports_each_selected_lane(fake_ctx, monke
             max_reference_images=0 if bucket == "t2i" else None,
         )
 
-    monkeypatch.setattr("server.tool_runtime.project_image_lane", lane)
+    monkeypatch.setattr("server.services.project.orientation.project_image_lane", lane)
     outcome = await run_declared_tool("get_model_capabilities", fake_ctx, {"media_type": "image"})
     assert outcome.problem is None
     assert outcome.value == {
@@ -80,7 +76,7 @@ async def test_get_image_capabilities_reports_model_missing_from_catalog_with_pr
             backend_model="t2i-model", provider_model=SimpleNamespace(provider_id="local"), max_reference_images=None
         )
 
-    monkeypatch.setattr("server.tool_runtime.project_image_lane", lane)
+    monkeypatch.setattr("server.services.project.orientation.project_image_lane", lane)
     outcome = await run_declared_tool("get_model_capabilities", fake_ctx, {"media_type": "image"})
     assert outcome.problem is None
     assert outcome.value["image"]["t2i"] == {"provider": "local", "model": "t2i-model", "max_reference_images": None}
@@ -1222,10 +1218,11 @@ async def test_normalize_drama_script_preserves_legacy_request_basis_when_manife
 ) -> None:
     from lib.artifacts.artifact_manifest import ArtifactKey, ProjectArtifactManifestAdapter
     from lib.artifacts.artifact_provenance import build_script_plan_basis
+    from lib.project.project_schema import CURRENT_PROJECT_SCHEMA_VERSION
 
     project = {
         **fake_ctx.pm.project_payload,
-        "schema_version": 7,
+        "schema_version": CURRENT_PROJECT_SCHEMA_VERSION,
         "title": "项目",
         "content_mode": "drama",
         "generation_mode": "storyboard",
@@ -1249,7 +1246,7 @@ async def test_normalize_drama_script_preserves_legacy_request_basis_when_manife
     class _Generator:
         async def generate(self, _request, project_name=None):
             await asyncio.to_thread(selected_source.write_text, "激活器可重建的另一份原文", encoding="utf-8")
-            activated = {**project, "schema_version": 8}
+            activated = {**project, "schema_version": CURRENT_PROJECT_SCHEMA_VERSION}
             fake_ctx.pm.project_payload = activated
             await asyncio.to_thread(
                 project_file.write_text, json.dumps(activated, ensure_ascii=False), encoding="utf-8"

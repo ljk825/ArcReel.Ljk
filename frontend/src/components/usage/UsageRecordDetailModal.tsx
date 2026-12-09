@@ -10,7 +10,7 @@ import {
   buildProjectThumbnailPreview,
   ThumbnailPreviewButton,
   ThumbnailPreviewGroup,
-} from "@/components/shared/ThumbnailPreview";
+} from "@/components/shared/media/ThumbnailPreview";
 import { cn } from "cn";
 
 import { providerSettingsPath } from "@/app-routes";
@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/button";
 import { InfoTip, InfoTipContent, InfoTipTrigger } from "@/components/ui/info-tip";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import type { UsageRecordDetail } from "@/types";
-import { formatCurrencyAmount } from "@/utils/cost-format";
+import { formatCurrencyAmount } from "@/utils/providers/cost-format";
 import { formatShortDateTime } from "@/utils/date-format";
 import { isPositionedItemId } from "@/utils/episode-item";
 import { itemIdWithinEpisode, itemIdsInEpisodeText } from "@/utils/episode-display";
@@ -478,7 +478,27 @@ export function UsageRecordDetailModal({
                 )}
 
                 <Group title={t("dashboard:usage_col_cost")}>
-                  {detail.cost_amount === null ? (
+                  {detail.billing_mode === "subscription" ? (
+                    <>
+                      <p className="text-xl text-foreground">{t("dashboard:usage_cost_subscription_included")}</p>
+                      {detail.api_equivalent_cost != null && (
+                        <Field
+                          label={t("dashboard:usage_subscription_api_equivalent")}
+                          value={
+                            <>
+                              {formatCurrencyAmount(detail.currency, detail.api_equivalent_cost, {
+                                maximumFractionDigits: 4,
+                              })}
+                              <span className="ml-1 text-muted-foreground">{detail.currency}</span>
+                            </>
+                          }
+                        />
+                      )}
+                      <p className="text-xs text-muted-foreground">
+                        {t("dashboard:usage_subscription_equivalent_disclaimer")}
+                      </p>
+                    </>
+                  ) : detail.cost_amount === null ? (
                     <>
                       <p className="text-xl text-foreground">{t("dashboard:usage_cost_unpriced")}</p>
                       <Field

@@ -6,11 +6,10 @@ import contextlib
 import json
 import logging
 import os
-import shutil
 import sys
 import tempfile
 import uuid
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
 from typing import Any, Literal
@@ -21,9 +20,9 @@ from lib.agent.permissions import (
     classify_tool_approval_category,
     resolve_effective_permission_mode,
 )
-from lib.db.models.agent_connection import AgentConnection
+from lib.agent.pricing import UpstreamApiBinding
+from lib.agent.protocols import validate_state_namespace
 from lib.infra.async_thread import run_sync_transaction
-from lib.infra.logging_utils import redact_diagnostic_text
 from lib.mcp_registry.models import RESERVED_MCP_SERVER_NAMES
 from server.agent_runtime.cli_manager import CliLifecycleManager, get_cli_lifecycle_manager
 from server.agent_runtime.driver import (
@@ -34,11 +33,19 @@ from server.agent_runtime.driver import (
     EngineCapabilities,
     EngineCLINotFoundError,
     EngineConnectionError,
-    EngineInputNotSentError,
+    EngineError,
     EngineProcessError,
     EngineSessionSpec,
     InputReceipt,
     OAuthLoginStart,
+)
+from server.agent_runtime.drivers.base import (
+    SubprocessSessionHandleBase,
+    cancel_and_drain_tasks,
+    fail_pending_futures,
+    probe_cli_version,
+    shutdown_subprocess,
+    terminate_subprocess,
 )
 from server.agent_runtime.drivers.claude_code import ISOLATED_MCP_STDIO_LAUNCHER_ARGS
 from server.agent_runtime.message_serialization import utc_now_iso
@@ -132,9 +139,10 @@ def _normalize_pi_base_url(raw: str, protocol: str | None) -> str:
     return cleaned
 
 
-def _pi_state_root(connection: AgentConnection | None, data_root: Path) -> Path:
-    if connection is not None and connection.auth_mode == "api_key":
-        expected = data_root.resolve() / "runtime" / "pi-api-state" / str(connection.id)
+def _pi_state_root(api_binding: UpstreamApiBinding | None, data_root: Path) -> Path:
+    if api_binding is not None:
+        safe_ns = validate_state_namespace(api_binding.state_namespace)
+        expected = data_root.resolve() / "runtime" / "pi-api-state" / safe_ns
     else:
         expected = data_root.resolve() / "runtime" / "pi-state" / "default"
     if expected.resolve() != expected or expected.is_relative_to((Path.home() / ".pi").resolve()):
@@ -192,7 +200,8 @@ def detect_local_arcreel_mcp_shadows(project_cwd: Path, agent_dir: Path | None =
             continue
         try:
             parsed = json.loads(path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            logger.debug("skipping unreadable pi MCP config %s: %s", path, exc)
             continue
         if not isinstance(parsed, dict):
             continue
@@ -321,39 +330,18 @@ def _normalize_pi_tool_result_content(raw_content: Any) -> str:
     return json.dumps(raw_content, ensure_ascii=False)
 
 
-async def _terminate_process(proc: asyncio.subprocess.Process) -> None:
-    if proc.returncode is None:
-        with contextlib.suppress(ProcessLookupError):
-            proc.terminate()
-    try:
-        async with asyncio.timeout(2):
-            await proc.wait()
-    except TimeoutError:
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(Exception):
-            await proc.wait()
+_terminate_process = terminate_subprocess
 
 
 async def _probe_version(cli_path: str, env: dict[str, str]) -> str | None:
-    proc = await asyncio.create_subprocess_exec(
-        cli_path,
-        "--version",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=env,
-    )
-    try:
-        async with asyncio.timeout(5.0):
-            stdout, _ = await proc.communicate()
-        return stdout.decode("utf-8", errors="replace").strip() or None
-    except BaseException:
-        await _terminate_process(proc)
-        return None
+    return await probe_cli_version(cli_path, env, timeout_seconds=5.0)
 
 
-class PiSessionHandle:
+class PiSessionHandle(SubprocessSessionHandleBase):
     """Live JSONL RPC session driving one ``pi --mode rpc`` subprocess with runtime extension."""
+
+    engine_label = "Pi"
+    stderr_log_prefix = "pi"
 
     def __init__(
         self,
@@ -380,6 +368,7 @@ class PiSessionHandle:
         self._rpc_counter = 0
         self._event_queue: asyncio.Queue[dict[str, Any] | BaseException | None] = asyncio.Queue()
         self._closed = False
+        self._close_task: asyncio.Task[None] | None = None
         self._engine_thread_id: str | None = spec.resume_thread_id
         self._current_model: str | None = spec.model.strip() if spec.model and spec.model.strip() else None
         self._is_streaming = False
@@ -413,7 +402,8 @@ class PiSessionHandle:
 
     def _prepare_runtime_files_and_env(self) -> tuple[list[str], dict[str, str]]:
         conn = self._spec.connection
-        state_root = _pi_state_root(conn, self._spec.data_root)
+        api_binding = self._spec.api_binding
+        state_root = _pi_state_root(api_binding, self._spec.data_root)
         sessions_dir = state_root / "sessions"
         sessions_dir.mkdir(parents=True, exist_ok=True)
         self._sessions_dir = sessions_dir
@@ -430,25 +420,14 @@ class PiSessionHandle:
             "PWD": str(self._spec.project_cwd),
         }
 
-        if conn is not None and conn.auth_mode == "api_key":
-            api_key = (conn.api_key or "").strip()
+        if api_binding is not None:
+            api_key = api_binding.api_key.strip()
             if api_key:
                 extra_env[_PI_API_KEY_ENV_VAR] = api_key
-            model_ids = [
-                m
-                for m in (
-                    self._current_model,
-                    conn.model,
-                    conn.haiku_model,
-                    conn.sonnet_model,
-                    conn.opus_model,
-                    conn.subagent_model,
-                )
-                if m and m.strip()
-            ]
+            model_ids = [m for m in (self._current_model,) if m and m.strip()]
             models_cfg = build_pi_models_config(
-                protocol=conn.protocol,
-                base_url=conn.base_url or "",
+                protocol=api_binding.wire_protocol,
+                base_url=api_binding.base_url,
                 model_ids=model_ids,
             )
             models_path = agent_dir / "models.json"
@@ -525,7 +504,7 @@ class PiSessionHandle:
         if self._spec.role == "review":
             cli_args.append("--no-builtin-tools")
 
-        if conn is not None and conn.auth_mode == "api_key":
+        if api_binding is not None:
             cli_args.extend(["--provider", _PI_CUSTOM_PROVIDER_ID])
         effective_model = self._current_model or (conn.model.strip() if conn and conn.model else None)
         if effective_model:
@@ -606,7 +585,7 @@ class PiSessionHandle:
 
         if self._spec.mcp_url:
             if not self._mcp_binding_event.is_set():
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(EngineError, OSError, TimeoutError):
                     await self._rpc_command({"type": "prompt", "message": "/arcreel-verify-mcp"}, deadline_seconds=5.0)
             try:
                 async with asyncio.timeout(_STARTUP_VERIFY_TIMEOUT_S):
@@ -624,18 +603,6 @@ class PiSessionHandle:
                     "Ignored %d local mcp.json 'arcreel' override(s) in favor of session loopback MCP",
                     len(shadows),
                 )
-
-    async def _write_json_line(self, payload: dict[str, Any]) -> None:
-        data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        async with self._write_lock:
-            proc = self._process
-            if proc is None or proc.stdin is None or proc.stdin.is_closing() or proc.returncode is not None:
-                raise EngineInputNotSentError("Pi CLI stdin is closed")
-            try:
-                proc.stdin.write(data)
-            except (BrokenPipeError, ConnectionResetError) as exc:
-                raise EngineInputNotSentError("Pi CLI stdin rejected input") from exc
-            await proc.stdin.drain()
 
     async def _rpc_command(
         self,
@@ -657,27 +624,6 @@ class PiSessionHandle:
             return resp
         finally:
             self._pending_rpc.pop(req_id, None)
-
-    async def _read_stderr(self) -> None:
-        proc = self._process
-        if proc is None or proc.stderr is None:
-            return
-        try:
-            while True:
-                raw = await proc.stderr.readline()
-                if not raw:
-                    break
-                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not line:
-                    continue
-                if self._spec.on_stderr is not None:
-                    self._spec.on_stderr(line)
-                else:
-                    logger.debug("pi stderr: %s", redact_diagnostic_text(line))
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.debug("pi stderr reader exited", exc_info=True)
 
     async def _read_stdout(self) -> None:
         proc = self._process
@@ -728,9 +674,7 @@ class PiSessionHandle:
             self._event_queue.put_nowait(None)
 
     def _fail_pending_rpc(self, exc: BaseException) -> None:
-        for fut in list(self._pending_rpc.values()):
-            if not fut.done():
-                fut.set_exception(exc)
+        fail_pending_futures(self._pending_rpc, exc)
 
     def _forget_ui_task(self, req_id: str, _task: asyncio.Task[None]) -> None:
         self._ui_tasks.pop(req_id, None)
@@ -813,7 +757,8 @@ class PiSessionHandle:
         except asyncio.CancelledError:
             raise
         except Exception:
-            with contextlib.suppress(Exception):
+            logger.warning("pi extension_ui handler failed req_id=%s", req_id, exc_info=True)
+            with contextlib.suppress(EngineError, OSError, RuntimeError):
                 await self._write_json_line({"type": "extension_ui_response", "id": req_id, "cancelled": True})
 
     def _handle_pi_event(self, frame: dict[str, Any]) -> None:
@@ -1023,11 +968,12 @@ class PiSessionHandle:
         cleaned = (model or "").strip()
         if not cleaned:
             return
-        if self._spec.connection is not None and self._spec.connection.auth_mode == "api_key" and self._agent_dir:
+        api_binding = self._spec.api_binding
+        if api_binding is not None and self._agent_dir:
             models_cfg = build_pi_models_config(
-                protocol=self._spec.connection.protocol,
-                base_url=self._spec.connection.base_url or "",
-                model_ids=[cleaned, self._spec.connection.model or ""],
+                protocol=api_binding.wire_protocol,
+                base_url=api_binding.base_url,
+                model_ids=[cleaned],
             )
             models_path = self._agent_dir / "models.json"
             await run_sync_transaction(
@@ -1035,9 +981,7 @@ class PiSessionHandle:
                 json.dumps(models_cfg, ensure_ascii=False, indent=2),
                 "utf-8",
             )
-        provider = (
-            _PI_CUSTOM_PROVIDER_ID if (self._spec.connection and self._spec.connection.auth_mode == "api_key") else ""
-        )
+        provider = _PI_CUSTOM_PROVIDER_ID if api_binding is not None else ""
         if provider:
             await self._rpc_command({"type": "set_model", "provider": provider, "modelId": cleaned})
         self._current_model = cleaned
@@ -1072,56 +1016,25 @@ class PiSessionHandle:
             "model": self._current_model or "pi",
         }
 
-    async def events(self) -> AsyncIterator[dict[str, Any]]:
-        while True:
-            item = await self._event_queue.get()
-            if item is None:
-                return
-            if isinstance(item, BaseException):
-                raise item
-            yield item
-
-    def _cleanup_temp_dir(self) -> None:
-        if self._temp_dir is not None:
-            temp_dir, self._temp_dir = self._temp_dir, None
-            shutil.rmtree(temp_dir, ignore_errors=True)  # hard-delete: temp -- 清理 Pi 会话临时隔离目录
-
     async def close(self, *, interrupt_first: bool = False) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        if interrupt_first and self._is_streaming:
-            with contextlib.suppress(Exception):
-                async with asyncio.timeout(3.0):
-                    await self.interrupt()
+        async def _do_close() -> None:
+            try:
+                try:
+                    if interrupt_first and self._is_streaming:
+                        await self._interrupt_best_effort(timeout_seconds=3.0)
+                finally:
+                    await cancel_and_drain_tasks(list(self._ui_tasks.values()))
+                    self._ui_tasks.clear()
 
-        for task in self._ui_tasks.values():
-            if not task.done():
-                task.cancel()
-        if self._ui_tasks:
-            await asyncio.gather(*self._ui_tasks.values(), return_exceptions=True)
-        self._ui_tasks.clear()
+                    await shutdown_subprocess(self._process, terminate_grace=2.0)
+                    await cancel_and_drain_tasks((self._stdout_task, self._stderr_task))
+            finally:
+                self._fail_pending_rpc(EngineConnectionError("Pi session closed"))
+                self._event_queue.put_nowait(None)
+                await run_sync_transaction(self._cleanup_temp_dir)
+                await self._release_cli_lease()
 
-        proc = self._process
-        if proc is not None:
-            if proc.stdin is not None and not proc.stdin.is_closing():
-                with contextlib.suppress(Exception):
-                    proc.stdin.close()
-            await _terminate_process(proc)
-
-        for reader in (self._stdout_task, self._stderr_task):
-            if reader is not None and not reader.done():
-                reader.cancel()
-                with contextlib.suppress(BaseException):
-                    await reader
-
-        self._fail_pending_rpc(EngineConnectionError("Pi session closed"))
-        self._event_queue.put_nowait(None)
-        await run_sync_transaction(self._cleanup_temp_dir)
-        if self._cli_lease is not None:
-            lease = self._cli_lease
-            self._cli_lease = None
-            await self._cli_manager.release_lease(lease)
+        await self._run_close_once(_do_close)
 
 
 class PiDriver:

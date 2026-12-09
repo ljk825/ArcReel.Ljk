@@ -47,25 +47,22 @@ from lib.generation.generation_result import (
 from lib.generation.generation_worker import GenerationWorker
 from lib.generation.video_request_facts import VideoRequestFactsFailure
 from lib.infra.api_errors import ConflictError
+from lib.infra.app_data_dir import AppDataDirStore, set_app_data_dir_store
 from lib.infra.async_thread import run_sync_transaction
 from lib.infra.data_root_layout import DataRootLayout
 from lib.project.project_manager import ProjectManager
 from lib.project.project_migration_failure import ProjectMigrationError, record_migration_failure
 from lib.project.project_schema import CURRENT_PROJECT_SCHEMA_VERSION
-from server.text_generation import TextGenerationRequest
-from server.tool_runtime import (
-    CallerContext,
+from server.services.episodes.planning import PlanEpisodesRequest, plan_episodes
+from server.services.episodes.script_authoring import (
     GenerateEpisodeScriptRequest,
     GenerateScriptPlanRequest,
-    PlanEpisodesRequest,
-    ProjectScope,
-    Services,
-    ToolRequest,
-    execute_queued_text_task,
     generate_episode_script,
     generate_script_plan,
-    plan_episodes,
 )
+from server.services.runtime import CallerContext, ProjectScope, Services, ToolRequest
+from server.services.tasks.text_tasks import execute_queued_text_task
+from server.text_generation import TextGenerationRequest
 from tests.factories import register_project_sources
 from tests.fakes import FakeTextGenerator, bind_session_factory, refuse_resume_execution, use_text_generator
 
@@ -498,6 +495,7 @@ async def test_queued_plan_resolves_data_root_from_current_config_and_preserves_
     projects.create_project("planning", content_mode="narration")
     projects.create_project_metadata("planning", "Planning", "", "narration")
     monkeypatch.setenv("ARCREEL_DATA_DIR", str(projects.data_root))
+    set_app_data_dir_store(AppDataDirStore(projects.data_root))
     payload: dict[str, Any] = {"instructions": "按章节"}
     if legacy_data_root:
         payload["projects_root"] = str(tmp_path / "moved-away")
@@ -576,6 +574,7 @@ async def test_queued_plan_failure_carries_the_way_out(
     projects.create_project("planning", content_mode="narration")
     projects.create_project_metadata("planning", "Planning", "", "narration")
     monkeypatch.setenv("ARCREEL_DATA_DIR", str(projects.data_root))
+    set_app_data_dir_store(AppDataDirStore(projects.data_root))
 
     class Planner:
         @classmethod
@@ -749,6 +748,7 @@ async def test_cancel_during_started_episode_script_commit_leaves_member_running
     bind_session_factory(monkeypatch, file_db_factory)
     projects = ProjectManager(tmp_path / "projects")
     monkeypatch.setenv("ARCREEL_DATA_DIR", str(projects.data_root))
+    set_app_data_dir_store(AppDataDirStore(projects.data_root))
     project_path = projects.create_project("script", content_mode="ad")
     projects.create_project_metadata("script", "Script", "", "ad")
     _admit_text_operations(projects, "script")
@@ -836,6 +836,7 @@ async def test_cancel_during_started_episode_plan_commit_leaves_member_running_t
     bind_session_factory(monkeypatch, file_db_factory)
     projects = ProjectManager(tmp_path / "projects")
     monkeypatch.setenv("ARCREEL_DATA_DIR", str(projects.data_root))
+    set_app_data_dir_store(AppDataDirStore(projects.data_root))
     project_path = projects.create_project("planning", content_mode="narration")
     projects.create_project_metadata("planning", "Planning", "", "narration")
     register_project_sources(projects, "planning", whole_source={"novel.txt": "第一章。少年得到古玉，玉中藏着剑诀。"})
@@ -945,6 +946,7 @@ async def test_cancel_during_first_blocked_plan_write_finishes_registration(
     bind_session_factory(monkeypatch, file_db_factory)
     projects = ProjectManager(tmp_path / "projects")
     monkeypatch.setenv("ARCREEL_DATA_DIR", str(projects.data_root))
+    set_app_data_dir_store(AppDataDirStore(projects.data_root))
     project_path = projects.create_project(project_name, content_mode="narration")
     projects.create_project_metadata(project_name, project_name, "", "narration")
     projects.update_project(project_name, lambda project: project.update(generation_mode=generation_mode))
@@ -1038,6 +1040,7 @@ async def test_missing_text_default_survives_submission_execution_and_persistenc
 ) -> None:
     projects = ProjectManager(tmp_path / "projects")
     monkeypatch.setenv("ARCREEL_DATA_DIR", str(projects.data_root))
+    set_app_data_dir_store(AppDataDirStore(projects.data_root))
     projects.create_project(project_name, content_mode=content_mode)
     projects.create_project_metadata(project_name, project_name, "", content_mode)
     projects.update_project(project_name, lambda project: project.update(generation_mode=generation_mode))
