@@ -55,6 +55,7 @@ PROJECT_BACKEND_FIELDS = (
     "video_provider_i2v",
     "video_provider_r2v",
     "image_provider_t2i",
+    "image_provider_t2i_scene",
     "image_provider_i2i",
     "default_image_backend",
     "text_backend_simple",
@@ -97,6 +98,7 @@ AGENT_PROJECT_SETTINGS = (
     "narration_delivery",
     "narration_voice",
     "narration_speed",
+    "narration_emotion",
     "character_voice_binding",
     *PROJECT_BACKEND_FIELDS,
     *PROJECT_TEXT_REASONING_FIELDS,
@@ -112,6 +114,7 @@ _NULLABLE_STRING_FIELDS = frozenset(
         "brief",
         "audio_backend",
         "narration_voice",
+        "narration_emotion",
     }
 )
 

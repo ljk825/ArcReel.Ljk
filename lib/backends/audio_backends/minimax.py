@@ -106,6 +106,8 @@ class MiniMaxAudioBackend:
         voice_setting: dict = {"voice_id": request.voice}
         if request.speed is not None:
             voice_setting["speed"] = request.speed
+        if request.emotion:
+            voice_setting["emotion"] = request.emotion
         payload = {
             "model": self._model,
             "text": request.text,

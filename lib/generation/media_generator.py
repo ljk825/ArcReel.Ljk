@@ -988,6 +988,7 @@ class MediaGenerator:
         voice: str,
         language_type: str = "Chinese",
         speed: float | None = None,
+        emotion: str | None = None,
         task_id: str | None = None,
         before_submit: Callable[[], Awaitable[None]] | None = None,
         before_commit: Callable[[Path], Awaitable[None]] | None = None,
@@ -1036,7 +1037,7 @@ class MediaGenerator:
                 purpose=CallPurpose.GENERATION_TASK,
                 inputs=_ledger_inputs(
                     voice=voice,
-                    parameters=_ledger_inputs(language_type=language_type, speed=speed),
+                    parameters=_ledger_inputs(language_type=language_type, speed=speed, emotion=emotion),
                 ),
             ) as call:
                 request = AudioSynthesisRequest(
@@ -1045,6 +1046,7 @@ class MediaGenerator:
                     voice=voice,
                     language_type=language_type,
                     speed=speed,
+                    emotion=emotion,
                 )
                 if before_submit is not None:
                     await before_submit()

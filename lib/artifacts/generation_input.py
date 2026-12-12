@@ -17,6 +17,7 @@
 时效解析器——规划器调用它时不会递归回到自己。
 """
 
+import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -71,6 +72,11 @@ DERIVATIVE_DESCRIPTION_REQUIRED_CODE = "derivative_description_required"
 DERIVATIVE_OWNER_SHEET_MISSING_CODE = "derivative_owner_sheet_missing"
 
 ASSET_SHEET_CANVAS_RATIO = "16:9"
+ASSET_SHEET_CANVAS_RATIO_BY_TYPE = {
+    "character": "3:4",
+    "scene": "16:9",
+    "prop": "1:1",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,6 +433,118 @@ def grid_references(
     return GridReferences(references=tuple(assembly.references), gaps=tuple(assembly.gaps))
 
 
+_ASSET_STYLE_OVERLAY_FILENAME = "style_by_asset_type.json"
+
+
+def _asset_style_overlay(project: Mapping[str, Any]) -> dict[str, str]:
+    """按资产类型覆盖资产图画风前缀的部署级配置（不写入 ``project.json``）。
+
+    文件位于应用数据根：``{"<项目标题>": {"character": "...", "scene": "...", "prop": "..."}}``。
+    读不到、格式不对或该类型没有值时静默回退到项目级 ``style``，不影响其他项目。
+    """
+
+    try:
+        from lib.infra.app_data_dir import app_data_dir
+
+        raw = json.loads((app_data_dir() / _ASSET_STYLE_OVERLAY_FILENAME).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(raw, Mapping):
+        return {}
+    entry = raw.get(str(project.get("title") or ""))
+    if not isinstance(entry, Mapping):
+        return {}
+    return {str(k): v for k, v in entry.items() if isinstance(v, str) and v.strip()}
+
+
+def _asset_sheet_style(project: Mapping[str, Any], asset_type: str) -> str:
+    """资产图画风：按资产类型取覆盖值，缺省仍用项目级 ``style``。"""
+
+    style = project.get("style", "")
+    override = _asset_style_overlay(project).get(asset_type)
+    return override if override else style
+
+
+_SCENE_GUARD_OVERLAY_FILENAME = "scene_subtype_guard.json"
+
+
+def _scene_guard_overlay() -> Mapping[str, Any]:
+    """场景 subtype guard 的部署级覆盖（不写模板、不改 settings）。
+
+    文件位于应用数据根，结构见 ``scene_subtype_guard.json``：``explicit`` 显式映射、
+    ``keywords`` 关键词、``guards`` 各 subtype 的构图/内容句与 Style 替换、``allow`` 每场景正向补语。
+    """
+
+    try:
+        from lib.infra.app_data_dir import app_data_dir
+
+        raw = json.loads((app_data_dir() / _SCENE_GUARD_OVERLAY_FILENAME).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return raw if isinstance(raw, Mapping) else {}
+
+
+def _scene_subtype(name: str, overlay: Mapping[str, Any]) -> str:
+    """显式映射 > 关键词命中数 > 默认 subtype（默认 architecture）。"""
+
+    explicit = overlay.get("explicit")
+    if isinstance(explicit, Mapping) and isinstance(explicit.get(name), str):
+        return str(explicit[name])
+    keywords = overlay.get("keywords")
+    if isinstance(keywords, Mapping):
+        best, best_hits = "", 0
+        for subtype, terms in keywords.items():
+            if not isinstance(terms, Sequence) or isinstance(terms, str):
+                continue
+            hits = sum(1 for term in terms if isinstance(term, str) and term and term in name)
+            if hits > best_hits:
+                best, best_hits = str(subtype), hits
+        if best:
+            return best
+    default = overlay.get("default_subtype")
+    return str(default) if isinstance(default, str) and default else "architecture"
+
+
+def _apply_scene_guard(prompt: str, name: str) -> str:
+    """按场景 subtype 替换模板的场景 guard；architecture 或无覆盖时原样返回。"""
+
+    overlay = _scene_guard_overlay()
+    if not overlay:
+        return prompt
+    subtype = _scene_subtype(name, overlay)
+    guards = overlay.get("guards")
+    guard = guards.get(subtype) if isinstance(guards, Mapping) else None
+    if not isinstance(guard, Mapping):
+        return prompt
+    composition, content = guard.get("composition"), guard.get("content")
+    if not isinstance(composition, str) or not isinstance(content, str):
+        return prompt
+    allow = overlay.get("allow")
+    if isinstance(allow, Mapping) and isinstance(allow.get(name), str) and allow[name].strip():
+        content = f"{content}另含{allow[name].strip()}。"
+    prompt = prompt.replace("单张环境全景建立镜头。", composition)
+    prompt = prompt.replace("画面只有建筑、器物与光影。", content)
+    for pair in guard.get("style_replace") or ():
+        if (
+            isinstance(pair, Sequence)
+            and len(pair) == 2
+            and isinstance(pair[0], str)
+            and isinstance(pair[1], str)
+            and pair[0]
+        ):
+            prompt = prompt.replace(pair[0], pair[1])
+    return prompt
+
+
+def _asset_sheet_canvas_ratio(asset: Mapping[str, Any], asset_type: str) -> str:
+    """资产图按内容选画布：角色竖版、场景横版、道具方版；条目可显式覆盖。"""
+
+    explicit = asset.get("aspect_ratio")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip()
+    return ASSET_SHEET_CANVAS_RATIO_BY_TYPE.get(asset_type, ASSET_SHEET_CANVAS_RATIO)
+
+
 def asset_sheet_input(
     project: Mapping[str, Any],
     *,
@@ -446,7 +564,7 @@ def asset_sheet_input(
 
     spec = ASSET_SPECS[asset_type]
     asset_name, asset = _asset_entry(project.get(spec.bucket_key), name, label=asset_type)
-    style = project.get("style", "")
+    style = _asset_sheet_style(project, asset_type)
     style_description = project.get("style_description", "")
     if not isinstance(style, str) or not isinstance(style_description, str):
         raise ValueError("asset sheet style and style description must be strings")
@@ -466,7 +584,7 @@ def asset_sheet_input(
             style=style,
             style_description=style_description,
         ),
-        canvas_ratio=ASSET_SHEET_CANVAS_RATIO,
+        canvas_ratio=_asset_sheet_canvas_ratio(asset, asset_type),
         references=tuple(assembly.references),
         gaps=tuple(assembly.gaps),
     )
@@ -502,7 +620,7 @@ def derivative_sheet_input(
 
     return DerivativeSheetInput(
         semantics=DerivativeSheetSemantics(owner=owner_name, derivative=derivative_name, description=description),
-        canvas_ratio=ASSET_SHEET_CANVAS_RATIO,
+        canvas_ratio=_asset_sheet_canvas_ratio(owner_asset, DERIVATIVE_ASSET_TYPE),
         references=tuple(assembly.references),
         gaps=tuple(assembly.gaps),
     )
@@ -811,7 +929,10 @@ def _render_prompt(semantics: GenerationSemantics, sent: Sequence[VisualReferenc
             )
         case AssetSheetSemantics():
             builder = _ASSET_SHEET_PROMPT_BUILDERS[semantics.asset_type]
-            return builder(semantics.name, semantics.description, semantics.style, semantics.style_description)
+            prompt = builder(semantics.name, semantics.description, semantics.style, semantics.style_description)
+            if semantics.asset_type == "scene":
+                prompt = _apply_scene_guard(prompt, semantics.name)
+            return prompt
         case DerivativeSheetSemantics():
             return build_character_derivative_prompt(semantics.description)
 

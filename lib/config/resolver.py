@@ -754,6 +754,7 @@ class ConfigResolver:
                         "audio_backend": backend,
                         "narration_voice": saved.get("narration_voice"),
                         "narration_speed": saved.get("narration_speed") or None,
+                        "narration_emotion": saved.get("narration_emotion") or None,
                     }
                 )
         if validate_profile:

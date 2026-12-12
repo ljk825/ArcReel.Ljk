@@ -19,7 +19,7 @@ from lib.artifacts.artifact_activation import (
 )
 from lib.artifacts.artifact_manifest import ArtifactBasis, ArtifactBasisDescriptor
 from lib.artifacts.artifact_version_provenance import IMAGE_ARTIFACT_BASIS_FIELD
-from lib.artifacts.generation_input import ASSET_SHEET_CANVAS_RATIO, FrozenGenerationInput
+from lib.artifacts.generation_input import ASSET_SHEET_CANVAS_RATIO, ASSET_SHEET_CANVAS_RATIO_BY_TYPE, FrozenGenerationInput
 from lib.artifacts.image_reference_snapshot import FrozenImageReferences
 from lib.artifacts.video_visual_provenance import resolve_video_aspect_ratio
 from lib.generation.generation_queue import ensure_dispatch_provider
@@ -66,9 +66,18 @@ def register_formal_task_artifact(
     )
 
 
+_ASSET_ASPECT_BY_RESOURCE = {
+    "characters": ASSET_SHEET_CANVAS_RATIO_BY_TYPE["character"],
+    "scenes": ASSET_SHEET_CANVAS_RATIO_BY_TYPE["scene"],
+    "props": ASSET_SHEET_CANVAS_RATIO_BY_TYPE["prop"],
+    "products": ASSET_SHEET_CANVAS_RATIO_BY_TYPE["prop"],
+    CHARACTER_DERIVATIVE_RESOURCE_TYPE: ASSET_SHEET_CANVAS_RATIO_BY_TYPE["character"],
+}
+
+
 def get_aspect_ratio(project: dict, resource_type: str) -> str:
-    if resource_type in ("characters", "scenes", "props", "products", CHARACTER_DERIVATIVE_RESOURCE_TYPE):
-        return ASSET_SHEET_CANVAS_RATIO
+    if resource_type in _ASSET_ASPECT_BY_RESOURCE:
+        return _ASSET_ASPECT_BY_RESOURCE[resource_type]
     return resolve_video_aspect_ratio(project, resource_type)
 
 

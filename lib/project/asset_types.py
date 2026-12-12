@@ -99,9 +99,12 @@ ASSET_SPECS: dict[str, AssetSpec] = {
         label_zh="场景",
         namespace_priority=1,
         reference_list_fields=("scenes",),
-        extra_string_fields=(),
+        # 参考图通道：场景资产图可带一张作者/运营侧原图，用于 strict era 参考。
+        # 注意：agent_editable_extra_fields 仅用于当前管理侧导入路径；长期应走专用上传 API。
+        original_image_fields=("reference_image",),
+        extra_string_fields=("reference_image",),
         extra_list_fields=(ALIASES_FIELD,),
-        agent_editable_extra_fields=(ALIASES_FIELD,),
+        agent_editable_extra_fields=(ALIASES_FIELD, "reference_image"),
     ),
     "prop": AssetSpec(
         asset_type="prop",
@@ -111,9 +114,11 @@ ASSET_SPECS: dict[str, AssetSpec] = {
         label_zh="道具",
         namespace_priority=2,
         reference_list_fields=("props",),
-        extra_string_fields=(),
+        # 参考图通道：道具资产图可带一张作者/运营侧原图，用于 strict era 参考。
+        original_image_fields=("reference_image",),
+        extra_string_fields=("reference_image",),
         extra_list_fields=(ALIASES_FIELD,),
-        agent_editable_extra_fields=(ALIASES_FIELD,),
+        agent_editable_extra_fields=(ALIASES_FIELD, "reference_image"),
     ),
     "product": AssetSpec(
         asset_type="product",

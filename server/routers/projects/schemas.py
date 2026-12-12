@@ -104,6 +104,7 @@ class CreateProjectRequest(BaseModel):
     video_provider_i2v: str | None = None
     video_provider_r2v: str | None = None
     image_provider_t2i: str | None = None
+    image_provider_t2i_scene: str | None = None
     image_provider_i2i: str | None = None
     default_image_backend: str | None = None
     text_backend_simple: str | None = None
@@ -148,6 +149,7 @@ class UpdateProjectRequest(BaseModel):
     video_provider_i2v: str | None = None
     video_provider_r2v: str | None = None
     image_provider_t2i: str | None = None
+    image_provider_t2i_scene: str | None = None
     image_provider_i2i: str | None = None
     default_image_backend: str | None = None
     video_generate_audio: bool | None = None

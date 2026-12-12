@@ -11,6 +11,8 @@
 """
 
 import asyncio
+import json
+import math
 import re
 import shutil
 import sys
@@ -40,6 +42,13 @@ MIX_LIMIT = 0.891251
 
 ACCEPTANCE_TOLERANCE_SECONDS = 0.1
 """验收时音视频流时长与剪辑时间线时长之间允许的最大偏差。"""
+
+LOUDNESS_TARGET_LUFS = -14.0
+LOUDNESS_TARGET_TP = -1.5
+LOUDNESS_TARGET_LRA = 11.0
+LOUDNESS_TOLERANCE_LU = 0.25
+LOUDNESS_TP_TOLERANCE_DB = 0.1
+"""正式成片的固定交付响度；render_final_cut 的 mux 完成后必须再过一遍 mastering。"""
 
 SUBTITLE_DOCUMENT = "subtitles.ass"
 SUBTITLE_FONTS_DIR = "fonts"
@@ -200,6 +209,169 @@ def segment_args(
         "mp4",
         str(output),
     ]
+
+
+def _loudnorm_measure_args(ffmpeg: str, path: Path) -> list[str]:
+    """第一遍 loudnorm 只测量，不写文件；JSON 走 stderr，因此不能用 ``-loglevel error``。"""
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-nostats",
+        "-loglevel",
+        "info",
+        "-i",
+        str(path),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-af",
+        f"loudnorm=I={LOUDNESS_TARGET_LUFS}:TP={LOUDNESS_TARGET_TP}:LRA={LOUDNESS_TARGET_LRA}:print_format=json",
+        "-f",
+        "null",
+        "-",
+    ]
+
+
+def _master_args(ffmpeg: str, source: Path, output: Path, measured: dict[str, str]) -> list[str]:
+    measured_i = measured["input_i"]
+    measured_tp = measured["input_tp"]
+    measured_lra = measured["input_lra"]
+    measured_thresh = measured["input_thresh"]
+    offset = measured["target_offset"]
+    return [
+        *_base_args(ffmpeg),
+        "-i",
+        str(source),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0",
+        "-c:v",
+        "copy",
+        "-af",
+        "loudnorm="
+        f"I={LOUDNESS_TARGET_LUFS}:TP={LOUDNESS_TARGET_TP}:LRA={LOUDNESS_TARGET_LRA}"
+        f":measured_I={measured_i}:measured_TP={measured_tp}:measured_LRA={measured_lra}"
+        f":measured_thresh={measured_thresh}:offset={offset}:linear=true",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ar",
+        str(AUDIO_SAMPLE_RATE),
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        str(output),
+    ]
+
+
+async def _measure_loudness(
+    ffmpeg: str, path: Path, *, deadlines: RenderDeadlines, spawn: Spawner | None
+) -> dict[str, str]:
+    args = _loudnorm_measure_args(ffmpeg, path)
+    try:
+        result = await run_with_deadline(
+            args,
+            deadline_seconds=deadlines.for_seconds(30),
+            grace=deadlines.grace,
+            capture_stderr=True,
+            spawn=spawn,
+        )
+    except SubprocessDeadlineExceeded:
+        raise FinalCutError("final_cut_render_failed", f"响度测量超时：{path.name}") from None
+    stderr = result.stderr.decode(errors="replace")
+    if result.returncode != 0:
+        raise FinalCutError("final_cut_render_failed", f"响度测量失败：{stderr.strip()[-_STDERR_TAIL:]}")
+    matches = re.findall(r"\{[^{}]+\}", stderr, flags=re.S)
+    if not matches:
+        raise FinalCutError("final_cut_render_failed", f"响度测量没有 JSON 输出：{stderr.strip()[-_STDERR_TAIL:]}")
+    try:
+        measured = json.loads(matches[-1])
+        for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset"):
+            if key not in measured:
+                raise KeyError(key)
+        return {key: str(measured[key]) for key in ("input_i", "input_tp", "input_lra", "input_thresh", "target_offset")}
+    except (ValueError, KeyError) as exc:
+        raise FinalCutError("final_cut_render_failed", f"响度测量结果不完整：{exc}") from exc
+
+
+async def master_loudness(
+    ffmpeg: str,
+    source: Path,
+    output: Path,
+    *,
+    deadlines: RenderDeadlines = DEFAULT_RENDER_DEADLINES,
+    spawn: Spawner | None = None,
+) -> None:
+    """把已封装成片做确定性 loudnorm mastering，视频流直接 copy，不改变 1920×1080。
+
+    第一遍测量，第二遍按 measured_* 做线性 loudnorm；若结果仍有偏差，再用一次限幅
+    gain 校正。静音/无法测量时保留原音轨，不阻断成片交付。
+    """
+    measured = await _measure_loudness(ffmpeg, source, deadlines=deadlines, spawn=spawn)
+    try:
+        integrated = float(measured["input_i"])
+    except ValueError:
+        integrated = float("nan")
+    if not math.isfinite(integrated):
+        await asyncio.to_thread(shutil.copyfile, source, output)
+        return
+
+    await _run(
+        _master_args(ffmpeg, source, output, measured),
+        deadline=deadlines.for_seconds(30),
+        grace=deadlines.grace,
+        spawn=spawn,
+        output=output,
+    )
+
+    final = await _measure_loudness(ffmpeg, output, deadlines=deadlines, spawn=spawn)
+    try:
+        final_i = float(final["input_i"])
+        final_tp = float(final["input_tp"])
+    except ValueError:
+        return
+    delta = LOUDNESS_TARGET_LUFS - final_i
+    if abs(delta) <= LOUDNESS_TOLERANCE_LU and final_tp <= LOUDNESS_TARGET_TP + LOUDNESS_TP_TOLERANCE_DB:
+        return
+
+    corrected = output.with_name(f"{output.stem}.corrected{output.suffix}")
+    gain = max(-6.0, min(6.0, delta))
+    args = [
+        *_base_args(ffmpeg),
+        "-i",
+        str(output),
+        "-map",
+        "0:v:0",
+        "-map",
+        "0:a:0",
+        "-c:v",
+        "copy",
+        "-af",
+        f"volume={gain:.3f}dB,alimiter=limit=0.75:level=false",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "192k",
+        "-ar",
+        str(AUDIO_SAMPLE_RATE),
+        "-movflags",
+        "+faststart",
+        "-f",
+        "mp4",
+        str(corrected),
+    ]
+    await _run(
+        args,
+        deadline=deadlines.for_seconds(30),
+        grace=deadlines.grace,
+        spawn=spawn,
+        output=corrected,
+    )
+    await asyncio.to_thread(corrected.replace, output)
 
 
 def _samples(frames: int, fps: int) -> int:
@@ -383,6 +555,9 @@ async def render_plan_to_file(
         spawn=spawn,
         output=output,
     )
+    mastered = workspace / "mastered.mp4"
+    await master_loudness(ffmpeg, output, mastered, deadlines=deadlines, spawn=spawn)
+    await asyncio.to_thread(mastered.replace, output)
 
 
 def _stage_subtitles(workspace: Path, document: str) -> None:
@@ -448,12 +623,15 @@ __all__ = [
     "ACCEPTANCE_TOLERANCE_SECONDS",
     "AUDIO_SAMPLE_RATE",
     "DEFAULT_RENDER_DEADLINES",
+    "LOUDNESS_TARGET_LUFS",
+    "LOUDNESS_TARGET_TP",
     "BgmInput",
     "FinalCutAcceptance",
     "NarrationInput",
     "RenderDeadlines",
     "accept_final_cut",
     "audio_mix_args",
+    "master_loudness",
     "mux_args",
     "render_plan_to_file",
     "segment_args",

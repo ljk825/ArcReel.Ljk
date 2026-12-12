@@ -13,7 +13,8 @@ NARRATION_DELIVERY_FIELD = "narration_delivery"
 TTS_BACKEND_FIELD = "audio_backend"
 TTS_VOICE_FIELD = "narration_voice"
 TTS_SPEED_FIELD = "narration_speed"
-TTS_GROUP_FIELDS = (TTS_BACKEND_FIELD, TTS_VOICE_FIELD, TTS_SPEED_FIELD)
+TTS_EMOTION_FIELD = "narration_emotion"
+TTS_GROUP_FIELDS = (TTS_BACKEND_FIELD, TTS_VOICE_FIELD, TTS_SPEED_FIELD, TTS_EMOTION_FIELD)
 NARRATION_CONFIG_FIELDS = (NARRATION_DELIVERY_FIELD, *TTS_GROUP_FIELDS)
 
 
@@ -25,6 +26,7 @@ class TtsSynthesisSettings:
     model_id: str
     voice: str
     speed: float | None
+    emotion: str | None = None
 
     def __post_init__(self) -> None:
         if not self.provider_id.strip():
@@ -35,6 +37,8 @@ class TtsSynthesisSettings:
             raise ValueError("voice must be non-empty")
         if self.speed is not None and (not math.isfinite(self.speed) or self.speed <= 0):
             raise ValueError("speed must be positive and finite or null")
+        if self.emotion is not None and not self.emotion.strip():
+            raise ValueError("emotion must be non-empty or null")
 
 
 class NarrationConfigError(ValueError):
@@ -92,7 +96,13 @@ def project_tts_settings(project: Mapping[str, object]) -> TtsSynthesisSettings 
     speed = parse_tts_speed(raw_speed)
     if raw_speed is not None and speed is None:
         return None
-    return TtsSynthesisSettings(provider_id=backend[0], model_id=backend[1], voice=voice.strip(), speed=speed)
+    raw_emotion = project.get(TTS_EMOTION_FIELD)
+    emotion = raw_emotion.strip() if isinstance(raw_emotion, str) and raw_emotion.strip() else None
+    if raw_emotion is not None and emotion is None:
+        return None
+    return TtsSynthesisSettings(
+        provider_id=backend[0], model_id=backend[1], voice=voice.strip(), speed=speed, emotion=emotion
+    )
 
 
 def tts_group_fields(settings: TtsSynthesisSettings) -> dict[str, object]:
@@ -102,6 +112,7 @@ def tts_group_fields(settings: TtsSynthesisSettings) -> dict[str, object]:
         TTS_BACKEND_FIELD: f"{settings.provider_id}/{settings.model_id}",
         TTS_VOICE_FIELD: settings.voice,
         TTS_SPEED_FIELD: settings.speed,
+        TTS_EMOTION_FIELD: settings.emotion,
     }
 
 

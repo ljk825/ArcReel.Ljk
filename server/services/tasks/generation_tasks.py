@@ -4,10 +4,11 @@ Task execution service for queued generation jobs.
 
 import asyncio
 import copy
+import json
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -103,6 +104,7 @@ from lib.script.reference_video.execution_checkpoint import (
     staged_media_path,
     staged_source_paths,
 )
+from lib.speech.asr_review import dialogue_texts, review_native_dialogue
 from lib.script.script_editor import ScriptEditError, resolve_items
 from lib.script.script_models import is_pending_authoring, resolve_content_mode
 from lib.script.script_skeleton import SKELETON_ENTITY_TYPES, SKELETON_ITEM_LABEL_KEYS, resolve_script_kind
@@ -560,6 +562,51 @@ def _resolve_tts_task_items(
     return resolve_items(script, kind="video_units")
 
 
+def _segment_voice(project_path: Path, segment_id: str) -> tuple[str | None, float | None]:
+    """读取 audio/segment-voice-map.json；返回逐 segment 的 voice_id/speed。"""
+
+    path = project_path / "audio" / "segment-voice-map.json"
+    if not path.is_file():
+        return None, None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None, None
+    segments = data.get("segments") if isinstance(data, dict) else None
+    entry = segments.get(segment_id) if isinstance(segments, dict) else None
+    if not isinstance(entry, dict):
+        return None, None
+    voice = entry.get("voice_id")
+    speed = entry.get("speed")
+    voice = voice.strip() if isinstance(voice, str) and voice.strip() else None
+    try:
+        speed = float(speed) if speed is not None else None
+    except (TypeError, ValueError):
+        speed = None
+    if speed is not None and (not math.isfinite(speed) or speed <= 0):
+        speed = None
+    return voice, speed
+
+
+def _segment_emotion(project_path: Path, segment_id: str) -> str | None:
+    """读取项目级 audio/emotion-map.json；按 segment 覆盖项目默认 emotion。"""
+
+    path = project_path / "audio" / "emotion-map.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    segments = data.get("segments") if isinstance(data, dict) else None
+    if isinstance(segments, dict):
+        value = segments.get(segment_id)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    default = data.get("default") if isinstance(data, dict) else None
+    return default.strip() if isinstance(default, str) and default.strip() else None
+
+
 async def execute_tts_task(
     project_name: str,
     resource_id: str,
@@ -572,7 +619,7 @@ async def execute_tts_task(
     """为一个 narrator-owned script unit 合成独立旁白配音。"""
     script_file = payload.get("script_file")
 
-    def _prepare() -> tuple[dict, Path, str, Any | None, int | None, bool, tuple[ArtifactInputClaim, ...]]:
+    def _prepare() -> tuple[dict, Path, str, Any | None, int | None, bool, tuple[ArtifactInputClaim, ...], str | None, str | None, float | None]:
         pm = get_project_manager()
         current_project = pm.load_project(project_name)
         reference_video_route = is_reference_video_project(current_project)
@@ -608,6 +655,8 @@ async def execute_tts_task(
                 raise SpeechAdmissionError(admission)
             if not text:
                 raise ValueError(f"segment {resource_id} 无可合成的旁白文本")
+            segment_emotion = _segment_emotion(project_path, str(resource_id))
+            segment_voice, segment_speed = _segment_voice(project_path, str(resource_id))
             return (
                 current_project,
                 project_path,
@@ -616,12 +665,15 @@ async def execute_tts_task(
                 episode,
                 reference_video_route,
                 (script_input.claim,),
+                segment_emotion,
+                segment_voice,
+                segment_speed,
             )
 
         legacy_text = payload.get("text") or payload.get("prompt")
         if not isinstance(legacy_text, str) or not legacy_text.strip():
             raise ValueError("tts task 需要 payload.text 或 payload.script_file 之一")
-        return current_project, project_path, legacy_text.strip(), None, None, reference_video_route, ()
+        return current_project, project_path, legacy_text.strip(), None, None, reference_video_route, (), None, None, None
 
     (
         project,
@@ -631,6 +683,9 @@ async def execute_tts_task(
         episode,
         reference_video_route,
         formal_input_claims,
+        segment_emotion,
+        segment_voice,
+        segment_speed,
     ) = await run_sync_transaction(_prepare)
 
     from lib.config.resolver import ConfigResolver
@@ -642,8 +697,15 @@ async def execute_tts_task(
         if isinstance(frozen, dict)
         else await ConfigResolver(async_session_factory).resolve_tts_synthesis_settings(project, validate_profile=False)
     )
+    if segment_emotion:
+        settings = replace(settings, emotion=segment_emotion)
+    if segment_voice:
+        settings = replace(settings, voice=segment_voice)
+    if segment_speed is not None:
+        settings = replace(settings, speed=segment_speed)
     voice = settings.voice
     speed = settings.speed
+    emotion = settings.emotion
     ctx = await resolve_generation_context(
         project_name,
         None,
@@ -829,6 +891,7 @@ async def execute_tts_task(
         resource_id=resource_id,
         voice=voice,
         speed=speed,
+        emotion=emotion,
         task_id=task_id,
         before_submit=_before_submit,
         before_commit=_measure_staged,
@@ -837,6 +900,7 @@ async def execute_tts_task(
         tts_model_id=settings.model_id,
         tts_voice=settings.voice,
         tts_speed=settings.speed,
+        tts_emotion=settings.emotion,
         tts_basis_digest=basis.digest if basis is not None else None,
     )
 
@@ -1444,6 +1508,33 @@ async def finalize_video_task(
         lambda: generator.versions.get_versions("videos", resource_id)["versions"][-1]["created_at"]
     )
 
+    warnings = list(warnings)
+    # 原生对白 ASR：只核对 dialogue；失败只追加 warning，不改变视频任务成败。
+    try:
+        def _load_asr_item():
+            script = get_project_manager().load_script(project_name, script_file)
+            items, id_field, _, _, _ = get_storyboard_items(script)
+            resolved = find_storyboard_item(items, id_field, resource_id)
+            return resolved[0] if resolved else None
+
+        asr_item = await asyncio.to_thread(_load_asr_item)
+        expected = dialogue_texts(asr_item)
+        if expected:
+            asr_result = await asyncio.to_thread(
+                review_native_dialogue, project_path, video_file, resource_id, expected
+            )
+            asr_status = asr_result.get("native_audio_asr_status")
+            if asr_status in {"FAIL", "WARN", "ERROR"}:
+                warnings.append({
+                    "code": "native_audio_asr_" + str(asr_status).lower(),
+                    "message": "原生对白 ASR 未通过，需人工试听；不要让角色对白退回 TTS",
+                    "unit_id": resource_id,
+                    "asr_status": asr_status,
+                    "asr_file": str(project_path / "audio" / f"{resource_id}_asr_review.json"),
+                })
+    except Exception as exc:
+        warnings.append({"code": "native_audio_asr_error", "message": str(exc), "unit_id": resource_id})
+
     return build_video_task_result(
         resource_type="videos",
         resource_id=resource_id,
@@ -1480,6 +1571,14 @@ async def execute_asset_sheet_task(
         return _project, _project_path, _generation_input
 
     project, project_path, generation_input = await asyncio.to_thread(_load)
+    # 场景资产可单独走建筑/材质 LoRA endpoint；角色/道具仍走项目通用 t2i。
+    # 只在无参考图的 t2i 场景生效，避免 i2i 通道被错配到 t2i-only LoRA 端点。
+    if kind == "scene" and not generation_input.references:
+        scene_provider = project.get("image_provider_t2i_scene")
+        if isinstance(scene_provider, str) and "/" in scene_provider:
+            provider_id, model_id = scene_provider.split("/", 1)
+            if provider_id.strip() and model_id.strip():
+                payload = {**payload, "image_provider": provider_id.strip(), "image_model": model_id.strip()}
     context = await resolve_generation_context(
         project_name,
         payload,

@@ -235,6 +235,7 @@ def _audio_settings(record: Mapping[str, Any]) -> TtsSynthesisSettings:
     model_id = record.get("tts_model_id")
     voice = record.get("tts_voice")
     speed = record.get("tts_speed")
+    emotion = record.get("tts_emotion")
     if (
         "tts_speed" not in record
         or not isinstance(provider_id, str)
@@ -247,6 +248,7 @@ def _audio_settings(record: Mapping[str, Any]) -> TtsSynthesisSettings:
             speed is not None
             and (isinstance(speed, bool) or not isinstance(speed, (int, float)) or parse_tts_speed(speed) is None)
         )
+        or (emotion is not None and (not isinstance(emotion, str) or not emotion.strip()))
     ):
         raise ValueError("version does not contain complete typed artifact metadata")
     return TtsSynthesisSettings(
@@ -254,6 +256,7 @@ def _audio_settings(record: Mapping[str, Any]) -> TtsSynthesisSettings:
         model_id=model_id,
         voice=voice,
         speed=speed,
+        emotion=emotion.strip() if isinstance(emotion, str) else None,
     )
 
 

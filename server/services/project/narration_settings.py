@@ -12,6 +12,7 @@ from lib.speech.narration_config import (
     NARRATION_DELIVERY_FIELD,
     POST_PRODUCTION,
     TTS_BACKEND_FIELD,
+    TTS_EMOTION_FIELD,
     TTS_GROUP_FIELDS,
     TTS_SPEED_FIELD,
     TTS_VOICE_FIELD,
@@ -30,6 +31,7 @@ class NarrationSettingsInput:
     audio_backend: str | None = None
     narration_voice: str | None = None
     narration_speed: float | None = None
+    narration_emotion: str | None = None
     provided: frozenset[str] = frozenset()
 
 
@@ -77,7 +79,7 @@ def apply_project_tts_patch(
             raise NarrationConfigError("narration_tts_model_required")
         raw_voice = patch.get(TTS_VOICE_FIELD)
         has_voice = bool(raw_voice.strip()) if isinstance(raw_voice, str) else raw_voice is not None
-        if has_voice or patch.get(TTS_SPEED_FIELD) is not None:
+        if has_voice or patch.get(TTS_SPEED_FIELD) is not None or patch.get(TTS_EMOTION_FIELD) is not None:
             raise NarrationConfigError("narration_tts_clear_conflict")
         for key in TTS_GROUP_FIELDS:
             project.pop(key, None)
@@ -93,11 +95,19 @@ def apply_project_tts_patch(
     if raw_speed is not None and speed is None:
         raise NarrationConfigError("narration_tts_speed_invalid")
     profile.validate(voice, speed)
+    raw_emotion = patch.get(TTS_EMOTION_FIELD, project.get(TTS_EMOTION_FIELD) if same else None)
+    emotion = raw_emotion.strip() if isinstance(raw_emotion, str) else ""
+    if raw_emotion is not None and not emotion:
+        raise NarrationConfigError("narration_tts_emotion_invalid")
     project.update({TTS_BACKEND_FIELD: normalized, TTS_VOICE_FIELD: voice})
     if speed is None:
         project.pop(TTS_SPEED_FIELD, None)
     else:
         project[TTS_SPEED_FIELD] = speed
+    if emotion:
+        project[TTS_EMOTION_FIELD] = emotion
+    else:
+        project.pop(TTS_EMOTION_FIELD, None)
 
 
 __all__ = [

@@ -157,6 +157,14 @@ def video_prompt_to_yaml(video_prompt: dict) -> str:
     ordered["Ambiance_Audio"] = video_prompt.get("ambiance_audio", "")
 
     if dialogue:
+        # H3 会同时生成画面和原生音频；台词只应进音频，不能画成字幕/屏幕文字。
+        ordered["Speech_Rendering"] = (
+            "Dialogue is audio-only. Speak the lines; never render them as subtitles, "
+            "captions, lower-third text, on-screen writing, or any visible text."
+        )
+        ordered["On_Screen_Text"] = (
+            "none; no subtitles, no captions, no written dialogue, no watermark, no logo"
+        )
         ordered["Dialogue"] = dialogue
     return builtin_templates.render("storyboard/video", body=_dump_prompt_yaml(ordered).rstrip()) + "\n"
 

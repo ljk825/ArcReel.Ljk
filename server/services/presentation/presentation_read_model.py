@@ -709,9 +709,11 @@ class PresentationReadModelService:
         )
         subtitle_file = safe_join(project_path, subtitle_path)
         presentation_file = safe_join(project_path, presentation_path)
+        # post_production 交付方式下字幕由后期自备：只保留呈现文件，不再物化字幕侧车。
+        materialize_subtitle = presentation.variant != POST_PRODUCTION
         subtitle_file.parent.mkdir(parents=True, exist_ok=True)
         presentation_file.parent.mkdir(parents=True, exist_ok=True)
-        subtitle_snapshot = subtitle_file.read_bytes() if subtitle_file.is_file() else None
+        subtitle_snapshot = subtitle_file.read_bytes() if materialize_subtitle and subtitle_file.is_file() else None
         presentation_snapshot = presentation_file.read_bytes() if presentation_file.is_file() else None
         adapter = ProjectArtifactManifestAdapter(project_path)
         subtitle_key = ArtifactKey.episode_subtitle(result.episode, resource_id, presentation.variant)
@@ -723,7 +725,7 @@ class PresentationReadModelService:
             resource_type=result.resource_type,
             script_file=result.script_file,
             presentation=presentation,
-            subtitle_artifact_path=subtitle_path,
+            subtitle_artifact_path=subtitle_path if materialize_subtitle else None,
             presentation_artifact_path=presentation_path,
         )
         subtitle_bytes = serialize_json_bytes(presentation.subtitle_artifact_dict())
@@ -731,18 +733,19 @@ class PresentationReadModelService:
         subtitle_attempted = False
         presentation_attempted = False
         try:
-            if subtitle_snapshot != subtitle_bytes:
+            if materialize_subtitle and subtitle_snapshot != subtitle_bytes:
                 subtitle_attempted = True
                 atomic_write_bytes(subtitle_file, subtitle_bytes)
             if presentation_snapshot != presentation_bytes:
                 presentation_attempted = True
                 atomic_write_bytes(presentation_file, presentation_bytes)
             manifest = ArtifactManifest(adapter)
-            manifest.register(
-                subtitle_key,
-                artifact_path=subtitle_path,
-                basis=presentation.subtitle_basis,
-            )
+            if materialize_subtitle:
+                manifest.register(
+                    subtitle_key,
+                    artifact_path=subtitle_path,
+                    basis=presentation.subtitle_basis,
+                )
             manifest.register(
                 presentation_key,
                 artifact_path=presentation_path,

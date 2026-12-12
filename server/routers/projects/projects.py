@@ -103,6 +103,7 @@ _PROJECT_BACKEND_FIELDS = (
     "video_provider_i2v",
     "video_provider_r2v",
     "image_provider_t2i",
+    "image_provider_t2i_scene",
     "image_provider_i2i",
     "default_image_backend",
     "text_backend_simple",

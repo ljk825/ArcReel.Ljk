@@ -24,6 +24,7 @@ class AudioSynthesisRequest:
     voice: str
     language_type: str = "Chinese"
     speed: float | None = None
+    emotion: str | None = None
 
 
 @dataclass

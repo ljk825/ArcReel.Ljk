@@ -148,6 +148,13 @@ class TestRenderStoryboardVideoPrompt:
         assert self._render(rendered) == rendered
         assert rendered.count("Avoid:") == 1
 
+    def test_dialogue_is_audio_only_and_forbids_on_screen_text(self):
+        rendered = self._render({"action": "起身", "camera_motion": "Static", "ambiance_audio": "风声"})
+        assert "Speech_Rendering:" in rendered
+        assert "Dialogue is audio-only" in rendered
+        assert "On_Screen_Text:" in rendered
+        assert "no subtitles" in rendered
+
     def test_speech_sections_already_in_body_are_not_appended_twice(self):
         """结构化 → 文本以当前渲染结果为初值：正文已带发声声明段时不叠出第二份。"""
         seed = self._render({"action": "起身", "camera_motion": "Static", "ambiance_audio": "风声"})

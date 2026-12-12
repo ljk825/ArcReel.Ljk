@@ -16,7 +16,7 @@ from lib.db.repositories.custom_provider_repo import CustomProviderRepository
 from lib.infra.api_errors import UnprocessableError
 from lib.speech.narration_config import parse_tts_backend
 
-TTS_KEYS = ("default_audio_backend", "narration_voice", "narration_speed")
+TTS_KEYS = ("default_audio_backend", "narration_voice", "narration_speed", "narration_emotion")
 
 
 def builtin_audio_profile(provider: str, model: str) -> AudioProfile:
@@ -54,9 +54,13 @@ async def patch_global_tts(svc: ConfigService, session: AsyncSession, patch: dic
     if not backend:
         if "default_audio_backend" not in patch:
             raise UnprocessableError("narration_tts_model_required")
-        if (patch.get("narration_voice") or "").strip() or patch.get("narration_speed") is not None:
+        if (
+            (patch.get("narration_voice") or "").strip()
+            or patch.get("narration_speed") is not None
+            or (patch.get("narration_emotion") or "").strip()
+        ):
             raise UnprocessableError("narration_tts_clear_conflict")
-        voice, speed = "", None
+        voice, speed, emotion = "", None, None
     else:
         pair = parse_tts_backend(backend)
         if pair is None:
@@ -73,6 +77,13 @@ async def patch_global_tts(svc: ConfigService, session: AsyncSession, patch: dic
         speed = patch.get(
             "narration_speed", ConfigService.parse_narration_speed(saved.get("narration_speed", "")) if same else None
         )
+        emotion = (
+            (patch.get("narration_emotion", saved.get("narration_emotion") if same else "") or "").strip() or None
+        )
         profile.validate(voice, speed)
-    for key, value in zip(TTS_KEYS, (backend, voice, "" if speed is None else str(speed)), strict=True):
+    for key, value in zip(
+        TTS_KEYS,
+        (backend, voice, "" if speed is None else str(speed), "" if emotion is None else emotion),
+        strict=True,
+    ):
         await svc.set_setting(key, value)
