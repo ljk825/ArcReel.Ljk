@@ -46,7 +46,7 @@ from lib.project.asset_derivatives import derivative_artifact_key
 from lib.project.project_manager import ProjectManager
 from lib.project.project_migration_report import load_migration_report
 from lib.project.project_schema import CURRENT_PROJECT_SCHEMA_VERSION
-from lib.script import script_review
+from lib.project.revision_store import RevisionStore
 from lib.speech.narration_delivery import TtsSynthesisSettings, build_narration_audio_basis_from_canonical_text
 from server.services.project import project_archive as project_archive_module
 from server.services.project.project_archive import (
@@ -451,6 +451,10 @@ class TestProjectArchiveService:
         _write_json(project_dir / "project.json", project)
         (project_dir / MANIFEST_FILENAME).unlink(missing_ok=True)
         _activate_artifact_manifest(project_dir)
+        original = pm.load_script("demo", "episode_1.json")
+        with pm.locked_script("demo", "episode_1.json") as script:
+            script["segments"][0]["novel_text"] = "改写"
+        history = RevisionStore(project_dir, "script", "1").history()
         startup_manifest = json.loads((project_dir / MANIFEST_FILENAME).read_text(encoding="utf-8"))
         service = ProjectArchiveService(pm)
 
@@ -469,6 +473,9 @@ class TestProjectArchiveService:
         assert (pm.get_project_path("demo") / "videos" / "scene_E1S01.mp4").exists()
         assert (pm.get_project_path("demo") / "drafts" / "episode_2").is_dir()
         imported_manifest = json.loads((pm.get_project_path("demo") / MANIFEST_FILENAME).read_text(encoding="utf-8"))
+        revisions = RevisionStore(pm.get_project_path("demo"), "script", "1")
+        assert revisions.history() == history
+        assert revisions.read(1).content == original
         assert imported_manifest == startup_manifest
 
     def test_import_rejects_official_manifest_claim_when_formal_bytes_were_replaced(self, tmp_path):
@@ -555,15 +562,11 @@ class TestProjectArchiveService:
         project["schema_version"] = CURRENT_PROJECT_SCHEMA_VERSION
         _write_json(project_dir / "project.json", project)
         _write_text(project_dir / "source" / "episode_1.txt", "原文")
-        script_plan_path = project_dir / "drafts" / "episode_1" / "script_plan_segments.json"
-        _write_json(script_plan_path, {"segments": [{"segment_id": "E1S01", "text": "原文"}]})
         _activate_artifact_manifest(project_dir)
 
         key = ArtifactKey.episode_script(1)
         before = ProjectArtifactManifestAdapter(project_dir).get_entry(key)
         assert before is not None
-        assert script_review.delete_script_plan_file(project_dir, 1, script_plan_path)
-        assert ProjectArtifactManifestAdapter(project_dir).get_entry(ArtifactKey.episode_script_plan(1)) is None
         assert ProjectArtifactManifestAdapter(project_dir).get_entry(key) == before
         assert (
             ArtifactCurrencyResolver(project_dir).compare(key, artifact_path="scripts/episode_1.json").status

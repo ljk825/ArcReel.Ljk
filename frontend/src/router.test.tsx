@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
@@ -12,27 +12,19 @@ import { createDeferred } from "@/test/deferred";
 import { makeWorkspaceResponse } from "@/test/factories";
 import { AppRoutes } from "@/router";
 
-vi.mock("@/components/layout", () => ({
-  StudioLayout: ({ children }: { children: React.ReactNode }) => (
-    <div data-testid="studio-layout">{children}</div>
-  ),
-}));
-
-vi.mock("@/components/canvas/StudioCanvasRouter", () => ({
-  StudioCanvasRouter: () => <div data-testid="studio-canvas-router">Studio Canvas</div>,
-}));
-
-vi.mock("@/components/pages/ProjectsPage", () => ({
-  ProjectsPage: () => <div data-testid="projects-page">Projects Page</div>,
-}));
-
-vi.mock("@/components/pages/SystemConfigPage", () => ({
-  SystemConfigPage: () => <div data-testid="system-config-page">System Config Page</div>,
-}));
-
-vi.mock("@/components/pages/ProjectSettingsPage", () => ({
-  ProjectSettingsPage: () => <div data-testid="project-settings-page">Project Settings Page</div>,
-}));
+vi.mock("@/components/studio/StudioWorkbench", async () => {
+  const { useWorkspaceProjection } = await import("@/hooks/useWorkspaceProjection");
+  const { useLocation } = await import("wouter");
+  const { parseStudioLocation } = await import("@/components/studio/studio-location");
+  return {
+    StudioWorkbench() {
+      const [path] = useLocation();
+      const { project, episode } = parseStudioLocation(path, "")!;
+      useWorkspaceProjection(project, episode, episode === null);
+      return null;
+    },
+  };
+});
 
 function renderAt(path: string) {
   const { hook } = memoryLocation({ path });
@@ -59,6 +51,29 @@ describe("AppRoutes", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it("大厅与资产库来回切换时保留导航和活跃会话轮询", async () => {
+    vi.spyOn(API, "listProjects").mockResolvedValue({ projects: [] });
+    vi.spyOn(API, "listAssets").mockResolvedValue({ items: [], total: 0, counts: { character: 0, scene: 0, prop: 0 } });
+    const sessions = vi.spyOn(API, "listActiveAgentSessions").mockResolvedValue({ sessions: [] });
+    renderAt("/app/studio");
+    await screen.findByRole("heading", { name: "所有项目" });
+    const library = screen.getByRole("link", { name: "全局资产库" });
+    fireEvent.click(library);
+    await screen.findByRole("heading", { name: "资产库" });
+    expect(library).toBeVisible();
+    expect(library).toHaveAttribute("aria-current", "page");
+    fireEvent.click(screen.getByRole("link", { name: "项目" }));
+    await screen.findByRole("heading", { name: "所有项目" });
+    expect(sessions).toHaveBeenCalledOnce();
+  });
+
+  it("直达项目时，认证完成前以可访问的骨架屏占位", () => {
+    useAuthStore.setState({ isLoading: true });
+    renderAt("/app/studio/demo/source");
+    expect(screen.getByRole("status", { name: "加载中…" })).toHaveAttribute("aria-busy", "true");
+    expect(screen.queryByText("加载中…")).not.toBeInTheDocument();
   });
 
   it("直达单集页时并行拉取 workspace 与当前集剧本，快速切集丢弃过期响应", async () => {
@@ -99,7 +114,7 @@ describe("AppRoutes", () => {
       return ep2Deferred.promise;
     });
 
-    const { hook, navigate } = memoryLocation({ path: "/app/projects/demo/episodes/1" });
+    const { hook, navigate } = memoryLocation({ path: "/app/studio/demo/episodes/1" });
     render(
       <Router hook={hook}>
         <AppRoutes />
@@ -114,7 +129,7 @@ describe("AppRoutes", () => {
     await act(async () => workspace.resolve(projection(1)));
     expect(useProjectsStore.getState().currentProjectData?.status).toBeUndefined();
     expect(useProjectsStore.getState().currentProjectData?.episodes[0].script_status).toBe("generated");
-    act(() => navigate("/app/projects/demo/episodes/2"));
+    act(() => navigate("/app/studio/demo/episodes/2"));
     await waitFor(() => {
       expect(getScriptSpy).toHaveBeenCalledWith("demo", "episode_2.json", { signal: expect.any(AbortSignal) });
     });
@@ -124,7 +139,7 @@ describe("AppRoutes", () => {
     expect(ep1Signal?.aborted).toBe(true);
 
     await act(async () => {
-      ep2Deferred.resolve({ script: { episode: 2, segments: [] }, revision: "r2" } as never);
+      ep2Deferred.resolve({ script: { episode: 2, segments: [] }, revision: 2 } as never);
     });
 
     await waitFor(() => {
@@ -133,7 +148,7 @@ describe("AppRoutes", () => {
     });
     await act(async () => broad.resolve(ws));
     expect(getScriptSpy).toHaveBeenCalledTimes(2);
-    await act(async () => ep1Deferred.resolve({ script: { episode: 1, segments: [] }, revision: "r1" } as never));
+    await act(async () => ep1Deferred.resolve({ script: { episode: 1, segments: [] }, revision: 1 } as never));
     expect(Object.keys(useProjectsStore.getState().currentScripts)).toEqual(["episode_2.json"]);
     expect(useProjectsStore.getState().activeEpisodeScript.episode).toBe(2);
   });
@@ -167,12 +182,12 @@ describe("AppRoutes", () => {
         case "/api/v1/projects/demo/workspace?episodes=2": return Response.json(projection(2));
         case "/api/v1/projects/demo/workspace": return Response.json(await broad.promise);
         case "/api/v1/projects/demo/scripts/episode_1.json":
-          return Response.json({ script: { episode: 1, segments: [] }, revision: "r1" });
+          return Response.json({ script: { episode: 1, segments: [] }, revision: 1 });
         default: throw new Error(`Unexpected request ${input}`);
       }
     });
 
-    const { hook, navigate } = memoryLocation({ path: "/app/projects/demo/episodes/1" });
+    const { hook, navigate } = memoryLocation({ path: "/app/studio/demo/episodes/1" });
     render(<Router hook={hook}><AppRoutes /></Router>);
 
     await waitFor(() => {
@@ -180,13 +195,13 @@ describe("AppRoutes", () => {
       expect(useProjectsStore.getState().activeEpisodeScript.episode).toBe(1);
     });
 
-    if (switchFirst) await act(async () => navigate("/app/projects/demo/episodes/2"));
+    if (switchFirst) await act(async () => navigate("/app/studio/demo/episodes/2"));
     const episodeTwoRequests = fetchSpy.mock.calls.filter(([url]) => url === "/api/v1/projects/demo/workspace?episodes=2");
     expect(episodeTwoRequests).toHaveLength(switchFirst ? 1 : 0);
     expect(useProjectsStore.getState().currentProjectData?.episodes[1].script_status).toBe(switchFirst ? "segmented" : undefined);
     await act(async () => broad.reject(new Error("timeout")));
     await waitFor(() => expect(useProjectsStore.getState().projectDetailLoading).toBe(false));
-    if (!switchFirst) act(() => navigate("/app/projects/demo/episodes/2"));
+    if (!switchFirst) act(() => navigate("/app/studio/demo/episodes/2"));
     await waitFor(() => {
       expect(useProjectsStore.getState().currentProjectData?.episodes[1].script_status).toBe("segmented");
       expect(useProjectsStore.getState().activeEpisodeScript.episode).toBeNull();
@@ -212,12 +227,12 @@ describe("AppRoutes", () => {
         case "/api/v1/projects/demo/workspace?episodes=1": return Response.json(await partial.promise);
         case "/api/v1/projects/demo/workspace": return Response.json(await broad.promise);
         case "/api/v1/projects/demo/scripts/episode_1.json":
-          return Response.json({ script: { episode: 1, segments: [] }, revision: "r1" });
+          return Response.json({ script: { episode: 1, segments: [] }, revision: 1 });
         default: throw new Error(`Unexpected request ${input}`);
       }
     });
 
-    const { hook } = memoryLocation({ path: "/app/projects/demo/episodes/1" });
+    const { hook } = memoryLocation({ path: "/app/studio/demo/episodes/1" });
     render(<Router hook={hook}><AppRoutes /></Router>);
 
     await act(async () => broad.reject(new Error("boom")));
@@ -264,10 +279,10 @@ describe("AppRoutes", () => {
     });
     const getScriptSpy = vi.spyOn(API, "getScript").mockResolvedValue({
       script: { episode: 2, segments: [] } as never,
-      revision: "r2",
+      revision: 2,
     });
 
-    const { hook, navigate } = memoryLocation({ path: "/app/projects/demo" });
+    const { hook, navigate } = memoryLocation({ path: "/app/studio/demo" });
     render(<Router hook={hook}><AppRoutes /></Router>);
 
     await waitFor(() => {
@@ -283,7 +298,7 @@ describe("AppRoutes", () => {
     expect(useProjectsStore.getState().currentProjectData?.status).toBeUndefined();
     expect(useProjectsStore.getState().projectDetailLoading).toBe(true);
 
-    act(() => navigate("/app/projects/demo/episodes/2"));
+    act(() => navigate("/app/studio/demo/episodes/2"));
     await waitFor(() => {
       expect(getWorkspaceSpy).toHaveBeenCalledWith("demo", { episodes: [2], signal: expect.any(AbortSignal) });
       expect(getScriptSpy).toHaveBeenCalledWith("demo", "episode_2.json", { signal: expect.any(AbortSignal) });
@@ -317,7 +332,7 @@ describe("AppRoutes", () => {
       seenTitles.push(s.currentProjectData?.title),
     );
 
-    const { hook, navigate } = memoryLocation({ path: "/app/projects/A" });
+    const { hook, navigate } = memoryLocation({ path: "/app/studio/A" });
     render(
       <Router hook={hook}>
         <AppRoutes />
@@ -327,7 +342,7 @@ describe("AppRoutes", () => {
       expect(API.getWorkspace).toHaveBeenCalledWith("A", { signal: expect.any(AbortSignal) });
     });
 
-    act(() => navigate("/app/projects/B"));
+    act(() => navigate("/app/studio/B"));
     await act(async () => {
       resolveA(
         makeWorkspaceResponse({ title: "A-迟到数据", content_mode: "narration", style: "", episodes: [], characters: {} }),
@@ -345,7 +360,7 @@ describe("AppRoutes", () => {
     expect(seenTitles).not.toContain("A-迟到数据");
   });
 
-  it.each(["/app/projects", "/app/projects/demo"])(
+  it.each(["/app/studio", "/app/studio/demo"])(
     "redirects unauthenticated route %s to top-level /login",
     async (path) => {
       useAuthStore.setState({ isAuthenticated: false, isLoading: false });
@@ -362,7 +377,7 @@ describe("AppRoutes", () => {
     vi.spyOn(API, "listCustomProviders").mockRejectedValue(new Error("backend not ready"));
     vi.spyOn(API, "getSystemConfig").mockRejectedValue(new Error("backend not ready"));
 
-    renderAt("/app/projects");
+    renderAt("/app/studio");
 
     await vi.advanceTimersByTimeAsync(0);
     expect(API.getProviders).toHaveBeenCalledTimes(1);

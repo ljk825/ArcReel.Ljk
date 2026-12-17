@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CircleAlert, Loader2, TriangleAlert, Upload } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -13,6 +13,7 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { useAppStore } from "@/stores/app-store";
 import { voidCall } from "@/utils/async";
 import type {
   AnyEndpointDefinition,
@@ -32,14 +33,16 @@ const MEDIA_TYPES: readonly ComfyuiMediaType[] = ["video", "image"];
 
 export function EndpointImportDialog({
   open,
+  workflowOnly,
   fileName,
-  definition,
-  validation,
+  definition: detectedDefinition,
+  validation: result,
   busy,
   saving,
   pending,
   mediaType,
   onSource,
+  onSourceChange,
   onMediaTypeChange,
   onCreateCopy,
   onOverwrite,
@@ -47,12 +50,14 @@ export function EndpointImportDialog({
   onCancel,
 }: {
   open: boolean;
+  workflowOnly?: boolean;
   fileName: string;
   definition: AnyEndpointDefinition | null;
   validation: EndpointValidateResponse | null;
   busy: boolean;
   saving: boolean;
   pending: boolean;
+  onSourceChange: () => void;
   onSource: (text: string, fileName: string) => void;
   mediaType: ComfyuiMediaType;
   onMediaTypeChange: (mediaType: ComfyuiMediaType) => void;
@@ -63,17 +68,15 @@ export function EndpointImportDialog({
 }) {
   const { t, i18n } = useTranslation(["dashboard", "common"]);
   const [source, setSource] = useState({ text: "", fileName: "" });
-  const [detected, setDetected] = useState<string | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const sourceSeq = useRef(0);
 
-  const stale = detected !== null && detected !== source.text;
-  const result = stale ? null : validation;
-  const detectedDefinition = stale ? null : definition;
+  useEffect(() => () => { sourceSeq.current++; }, []);
 
-  const submitSource = (text: string, name: string) => {
-    setDetected(text);
-    onSource(text, name);
+  const changeSource = (text: string) => {
+    sourceSeq.current++;
+    setSource({ text, fileName: "" });
+    onSourceChange();
   };
 
   const schemaVersion = result?.schema_version;
@@ -84,7 +87,8 @@ export function EndpointImportDialog({
   const errors = (result?.errors ?? []).filter(
     (issue) => !(isRawWorkflow && issue.code === "comfyui_binding_required"),
   );
-  const hasErrors = errors.length > 0;
+  const wrongKind = workflowOnly && result && !toBindings && errors.length === 0;
+  const hasErrors = errors.length > 0 || !!wrongKind;
 
   const subtitle = [
     fileName || (result || pending ? t("ce_import_pasted") : ""),
@@ -103,13 +107,13 @@ export function EndpointImportDialog({
     >
       <DialogContent size="lg" showCloseButton={false}>
         <DialogHeader>
-          <DialogTitle>{t("ce_import_title")}</DialogTitle>
+          <DialogTitle>{t(workflowOnly ? "provider_import_workflow" : "ce_import_title")}</DialogTitle>
           {subtitle && <DialogDescription>{subtitle}</DialogDescription>}
         </DialogHeader>
         <DialogBody>
           <div className="flex flex-col gap-4">
             <div className="flex flex-col gap-2">
-              <p className="text-sm text-muted-foreground">{t("ce_import_source_desc")}</p>
+              <p className="text-sm text-muted-foreground">{t(workflowOnly ? "provider_workflow_hint" : "ce_import_source_desc")}</p>
               <div className="flex flex-wrap items-center gap-2">
                 <Button
                   variant="outline"
@@ -129,14 +133,17 @@ export function EndpointImportDialog({
                     const file = event.target.files?.[0];
                     event.target.value = "";
                     if (!file) return;
-                    sourceSeq.current += 1;
+                    changeSource("");
                     const pick = sourceSeq.current;
                     voidCall(
                       file.text().then((text) => {
                         if (pick !== sourceSeq.current) return;
                         setSource({ text, fileName: file.name });
-                        submitSource(text, file.name);
+                        onSource(text, file.name);
                       }),
+                      () => {
+                        if (pick === sourceSeq.current) useAppStore.getState().pushToast(t("common:load_failed"), "error");
+                      },
                     );
                   }}
                 />
@@ -149,18 +156,16 @@ export function EndpointImportDialog({
                 placeholder={t("ce_import_paste_placeholder")}
                 spellCheck={false}
                 translate="no"
+                readOnly={busy && !pending}
                 value={source.text}
-                onChange={(event) => {
-                  sourceSeq.current += 1;
-                  setSource({ text: event.target.value, fileName: "" });
-                }}
+                onChange={(event) => changeSource(event.target.value)}
               />
               <div className="flex justify-end">
                 <Button
                   variant="outline"
                   size="sm"
                   disabled={busy || pending || source.text.trim() === ""}
-                  onClick={() => submitSource(source.text, source.fileName)}
+                  onClick={() => onSource(source.text, source.fileName)}
                 >
                   {t("ce_import_detect")}
                 </Button>
@@ -256,7 +261,8 @@ export function EndpointImportDialog({
               </div>
             )}
 
-            {result && !toBindings && (
+            {wrongKind && <p role="alert" className="text-sm text-warn">{t("provider_workflow_hint")}</p>}
+            {result && !toBindings && !workflowOnly && (
               <EndpointDuplicateChoices
                 duplicates={result.duplicates}
                 disabled={busy || hasErrors}

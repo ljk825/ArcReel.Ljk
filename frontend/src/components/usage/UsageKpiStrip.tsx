@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { UsageSummary } from "@/types";
-import { formatCurrencyAmount } from "@/utils/providers/cost-format";
+import { usageCostParts } from "./usage-cost";
 import { formatCalendarDay, formatCount, formatRatio } from "./usage-record-format";
 
 const DASH = "—";
@@ -17,8 +17,8 @@ function Cell({ label, value, sub }: { label: string; value: string; sub: ReactN
   return (
     <div className="flex min-w-0 flex-col gap-1 px-4 py-3">
       <dt className="text-xs font-medium text-muted-foreground">{label}</dt>
-      <dd className="num text-2xl leading-tight text-foreground">{value}</dd>
-      <dd className="truncate text-xs text-muted-foreground">{sub}</dd>
+      <dd className="num wrap-anywhere text-2xl leading-tight text-foreground">{value}</dd>
+      <dd className="text-xs wrap-anywhere text-muted-foreground">{sub}</dd>
     </div>
   );
 }
@@ -29,13 +29,12 @@ export function UsageKpiStrip({ summary }: { summary: UsageSummary | null }) {
 
   const kpi = summary?.kpi;
   const primary = summary?.primary_currency ?? null;
-  const costEntries = Object.entries(kpi?.cost ?? {}).filter(([, amount]) => amount > 0);
-  const primaryAmount = primary ? (kpi?.cost[primary] ?? 0) : 0;
-  const others = costEntries.filter(([currency]) => currency !== primary);
+  const cost = kpi ? usageCostParts(kpi, primary) : null;
   const costSub =
     [
-      ...others.map(([currency, amount]) => `+ ${formatCurrencyAmount(currency, amount)}`),
-      ...(kpi && kpi.unpriced_calls > 0 ? [t("usage_kpi_unpriced_count", { count: kpi.unpriced_calls })] : []),
+      ...(cost?.others.map((amount) => `+ ${amount}`) ?? []),
+      ...(cost && cost.subscription > 0 ? [t("usage_cost_subscription_calls", { count: cost.subscription })] : []),
+      ...(cost && cost.unpriced > 0 ? [t("usage_kpi_unpriced_count", { count: cost.unpriced })] : []),
     ].join("  ") || DASH;
 
   return (
@@ -61,7 +60,7 @@ export function UsageKpiStrip({ summary }: { summary: UsageSummary | null }) {
       />
       <Cell
         label={primary ? `${t("usage_kpi_cost")} · ${primary}` : t("usage_kpi_cost")}
-        value={primary ? formatCurrencyAmount(primary, primaryAmount) : DASH}
+        value={cost?.main ?? DASH}
         sub={costSub}
       />
     </dl>

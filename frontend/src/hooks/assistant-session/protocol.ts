@@ -5,6 +5,7 @@ import type {
   AgentSessionDefaultsResponse,
   ContextUsageSnapshot,
   EngineCapabilities,
+  GenerationEstimateRequest,
   PendingApproval,
   PendingQuestion,
   PermissionMode,
@@ -13,10 +14,8 @@ import type {
   SessionStatus,
   TimelineEntry,
 } from "@/types";
-import { ALL_PERMISSION_MODES } from "@/types";
+import { ALL_PERMISSION_MODES, GENERATION_ASSET_TYPES } from "@/types";
 import { ALL_REASONING_EFFORTS, type ReasoningEffort } from "@/types/system/system";
-import { tryParseJson } from "@/utils/json";
-import { safeLocalStorageGet, safeLocalStorageSet } from "@/utils/storage";
 
 const VALID_SESSION_STATUSES: ReadonlySet<SessionStatus> = new Set([
   "idle",
@@ -33,7 +32,6 @@ export function parseSessionStatus(value: unknown): SessionStatus | null {
   return VALID_SESSION_STATUSES.has(value as SessionStatus) ? (value as SessionStatus) : null;
 }
 
-const LAST_SESSION_KEY = "arcreel:lastSessionByProject";
 
 export function configErrorDetail(error: unknown): string | null {
   if (!(error instanceof ApiRequestError)) return null;
@@ -91,7 +89,7 @@ export function parsePermissionMode(raw: unknown): PermissionMode {
   if (typeof raw === "string" && (ALL_PERMISSION_MODES as readonly string[]).includes(raw)) {
     return raw as PermissionMode;
   }
-  return "full-access";
+  return "auto";
 }
 
 export function sessionMetaToConfig(meta: Record<string, unknown>): AgentSessionConfig {
@@ -117,6 +115,7 @@ export function sessionMetaToConfig(meta: Record<string, unknown>): AgentSession
     model: typeof meta.model === "string" && meta.model.trim() ? meta.model : null,
     reasoning_effort: parseReasoningEffort(meta.reasoning_effort),
     permission_mode: parsePermissionMode(meta.permission_mode),
+    permission_fallback_reason: typeof meta.permission_fallback_reason === "string" ? meta.permission_fallback_reason : null,
     connection_missing: Boolean(meta.connection_missing),
     account_changed: Boolean(meta.account_changed),
     archived_readonly: Boolean(meta.archived_readonly),
@@ -145,6 +144,7 @@ export function defaultsResponseToConfig(res: AgentSessionDefaultsResponse): Age
     model: res.model,
     reasoning_effort: res.reasoning_effort,
     permission_mode: parsePermissionMode(res.permission_mode),
+    permission_fallback_reason: res.permission_fallback_reason,
     connection_missing: false,
     account_changed: false,
     archived_readonly: false,
@@ -173,6 +173,7 @@ export function mergeSessionMetaWithConfig(
     model: next.model,
     reasoning_effort: next.reasoning_effort,
     permission_mode: next.permission_mode,
+    permission_fallback_reason: next.permission_fallback_reason,
     connection_missing: next.connection_missing,
     account_changed: next.account_changed,
     archived_readonly: next.archived_readonly,
@@ -192,7 +193,7 @@ export function buildDraftSessionConfigArg(draftConfig: AgentSessionConfig | nul
       !draftConfig.provider_id &&
       draftConfig.model === null &&
       draftConfig.reasoning_effort === null &&
-      draftConfig.permission_mode === "full-access")
+      draftConfig.permission_mode === "auto")
   ) {
     return undefined;
   }
@@ -204,7 +205,7 @@ export function buildDraftSessionConfigArg(draftConfig: AgentSessionConfig | nul
     ...(draftConfig.engine_kind ? { engine_kind: draftConfig.engine_kind } : {}),
     model: draftConfig.model,
     reasoning_effort: draftConfig.reasoning_effort,
-    permission_mode: draftConfig.permission_mode,
+    ...(draftConfig.permission_fallback_reason ? {} : { permission_mode: draftConfig.permission_mode }),
   };
 }
 
@@ -237,7 +238,7 @@ export function buildOptimisticNewSession(
     wire_protocol: draftConfig?.wire_protocol ?? null,
     model: draftConfig?.model ?? null,
     reasoning_effort: draftConfig?.reasoning_effort ?? null,
-    permission_mode: draftConfig?.permission_mode ?? "full-access",
+    permission_mode: draftConfig?.permission_mode ?? "auto",
     connection_missing: false,
     account_changed: false,
     archived_readonly: false,
@@ -268,7 +269,7 @@ export function buildOptimisticBranchSession(
     wire_protocol: origin?.wire_protocol ?? sessionConfig?.wire_protocol ?? null,
     model: origin?.model ?? sessionConfig?.model ?? null,
     reasoning_effort: origin?.reasoning_effort ?? sessionConfig?.reasoning_effort ?? null,
-    permission_mode: origin?.permission_mode ?? sessionConfig?.permission_mode ?? "full-access",
+    permission_mode: origin?.permission_mode ?? sessionConfig?.permission_mode ?? "auto",
     created_at: preserveCreatedAt ? (origin?.created_at ?? now) : now,
     updated_at: now,
   };
@@ -335,12 +336,66 @@ export function getPendingQuestionFromEvent(payload: Record<string, unknown>): P
   };
 }
 
+function isPositiveInteger(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function isEstimateRequest(value: unknown): value is GenerationEstimateRequest {
+  if (!isRecord(value)) return false;
+  const {
+    scope, action, episode_id: episode, unit_ids: ids, timeline_id: timeline, revision, force, asset_type: asset,
+    storyboard_method: method, confirmed_request_duration_seconds: duration, confirmed_request_durations: durations, ...extra
+  } = value;
+  if (Object.keys(extra).length || (force !== undefined && typeof force !== "boolean")) return false;
+  if (episode !== undefined && !isPositiveInteger(episode)) return false;
+  if (ids !== undefined) {
+    if (!Array.isArray(ids) || !ids.length || !ids.every((id) => typeof id === "string" && id.trim())) return false;
+  } else if (force) return false;
+
+  if (method !== undefined) {
+    if (action !== "storyboard" || (method !== "single" && method !== "grid")) return false;
+    if (method === "grid" && scope !== "batch") return false;
+  }
+  if (duration !== undefined && (action !== "video" || !isPositiveInteger(duration))) return false;
+  if (durations !== undefined) {
+    if (action !== "video" || !isRecord(durations) || !Object.values(durations).every(isPositiveInteger)) return false;
+  }
+  if (asset !== undefined) {
+    if (action !== "asset" || episode || ids || !GENERATION_ASSET_TYPES.some((type) => type === asset)) return false;
+  }
+  if (scope === "export") {
+    return action === "video" && !episode && !force && typeof timeline === "string" && timeline.trim().length > 0
+      && (revision === undefined || isPositiveInteger(revision));
+  }
+  if (timeline !== undefined || revision !== undefined || (scope !== "batch" && scope !== "single")) return false;
+  if (scope === "single" && ids?.length !== 1) return false;
+  return action === "asset" || ((action === "storyboard" || action === "video") && episode !== undefined);
+}
+
+function approvalEstimate(tool: string, value: unknown): PendingApproval["estimate_request"] {
+  if (!/^(?:mcp__arcreel__|mcp_arcreel_)?generate_grid$/.test(tool)) {
+    return isEstimateRequest(value) ? value : null;
+  }
+  if (!isRecord(value)) return null;
+  // 旧会话只有工具名和通用宫格请求。只为该工具补上整批估算标记。
+  const { approval_tool: source = "generate_grid", ...request } = value;
+  if (source !== "generate_grid" || !isEstimateRequest(request) || request.action !== "storyboard"
+    || request.storyboard_method !== "grid" || !!request.force !== !!request.unit_ids) return null;
+  return { ...request, approval_tool: source };
+}
+
 export function getPendingApprovalFromEvent(payload: Record<string, unknown>): PendingApproval | null {
   if (typeof payload.approval_id !== "string" || typeof payload.tool_name !== "string") {
     return null;
   }
   return {
     approval_id: payload.approval_id,
+    delegated_session_id: typeof payload.delegated_session_id === "string" ? payload.delegated_session_id : null,
+    parent_tool_use_id: typeof payload.parent_tool_use_id === "string" ? payload.parent_tool_use_id : null,
     session_id: typeof payload.session_id === "string" ? payload.session_id : "",
     category: (typeof payload.category === "string" ? payload.category : "generic") as PendingApproval["category"],
     tool_name: payload.tool_name,
@@ -354,28 +409,8 @@ export function getPendingApprovalFromEvent(payload: Record<string, unknown>): P
     decision_reason: typeof payload.decision_reason === "string" ? payload.decision_reason : null,
     tool_use_id: typeof payload.tool_use_id === "string" ? payload.tool_use_id : null,
     created_at: typeof payload.created_at === "string" ? payload.created_at : undefined,
+    estimate_request: approvalEstimate(payload.tool_name, payload.estimate_request),
   };
-}
-
-function readLastSessionMap(): Record<string, unknown> {
-  const raw = safeLocalStorageGet(LAST_SESSION_KEY);
-  if (!raw) return {};
-  const parsed = tryParseJson(raw);
-  if (!parsed.ok || !parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
-    return {};
-  }
-  return parsed.value as Record<string, unknown>;
-}
-
-export function getLastSessionId(projectName: string): string | null {
-  const value = readLastSessionMap()[projectName];
-  return typeof value === "string" ? value : null;
-}
-
-export function saveLastSessionId(projectName: string, sessionId: string): void {
-  const map = readLastSessionMap();
-  map[projectName] = sessionId;
-  safeLocalStorageSet(LAST_SESSION_KEY, JSON.stringify(map));
 }
 
 export interface ConfigRevisionTracker {

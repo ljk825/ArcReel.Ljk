@@ -1,4 +1,4 @@
-"""项目工作台、工作流状态、视频能力与 Agent Profile 路由。"""
+"""项目工作台、视频能力与 Agent Profile 路由。"""
 
 import asyncio
 import logging
@@ -25,15 +25,10 @@ from lib.infra.async_thread import (
     run_sync_transaction,
 )
 from lib.project.asset_fingerprints import compute_asset_fingerprints
+from lib.project.pending_items import PendingItem, PendingItemsReader
 from lib.project.project_manager import get_project_manager
-from lib.workflow.workflow_plan import WorkflowPlan, WorkflowPlanRequest
-from lib.workflow.workflow_state import (
-    EpisodeNextSteps,
-    ProjectSummary,
-    WorkflowRequestError,
-    WorkflowStateService,
-    WorkflowStatus,
-)
+from lib.project.project_migration_report import visible_migration_report
+from lib.project.project_summary import ProjectSummary, ProjectSummaryRequestError, ProjectSummaryService
 from server.http.auth import CurrentUser
 from server.http.dependencies import ProjectReads, require_project_migration_ok
 from server.http.i18n import Translator
@@ -42,22 +37,25 @@ from server.routers.projects.schemas import (
     WorkspaceResponse,
     WorkspaceSummary,
 )
-from server.services.project import workflow_planner as workflow_plan_service
 from server.services.project.episode_display import present_episode_diagnostics
 from server.services.tasks.video_caps import resolve_project_video_capabilities
 
 router = APIRouter()
 
 
-def get_workflow_state_service() -> WorkflowStateService:
-    return WorkflowStateService(get_project_manager())
+def get_project_summary_service() -> ProjectSummaryService:
+    return ProjectSummaryService(get_project_manager())
 
 
-WorkflowStateServiceDep = Annotated[WorkflowStateService, Depends(get_workflow_state_service)]
+ProjectSummaryServiceDep = Annotated[ProjectSummaryService, Depends(get_project_summary_service)]
 
 
 def project_status_payload(
-    summary: ProjectSummary, project: dict[str, Any], translate: Callable[..., str]
+    summary: ProjectSummary,
+    project: dict[str, Any],
+    translate: Callable[..., str],
+    *,
+    pipeline: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """项目级状态负载：项目摘要去掉每集明细。
 
@@ -66,7 +64,10 @@ def project_status_payload(
     剧集接口取。
     """
 
-    return present_episode_diagnostics(summary.model_dump(mode="json", exclude={"episodes"}), project, translate)
+    payload = summary.model_dump(mode="json", exclude={"episodes"})
+    if pipeline is not None:
+        payload["pipeline"] = pipeline
+    return present_episode_diagnostics(payload, project, translate)
 
 
 def merge_episode_summaries(project: dict[str, Any], summary: ProjectSummary) -> dict[str, Any]:
@@ -154,82 +155,6 @@ async def get_video_capabilities(
         ) from exc
 
 
-@router.get("/projects/{name}/workflow-status", response_model=WorkflowStatus)
-async def get_workflow_status(
-    name: str,
-    _t: Translator,
-    current_user: CurrentUser,
-    reads: ProjectReads,
-    episode: Annotated[int | None, Query(ge=1)] = None,
-):
-    """Return the authenticated, server-authoritative project workflow status."""
-
-    try:
-        manager = get_project_manager()
-        read = await reads.run(
-            ("workflow-status-v3", id(manager), name, current_user.id, current_user.role, episode),
-            lambda: asyncio.to_thread(WorkflowStateService(manager).read_status, name, episode),
-        )
-        return present_episode_diagnostics(read.value, read.require_project(), _t)
-    except FileNotFoundError as exc:
-        raise NotFoundError("project_not_found", name=name) from exc
-    except WorkflowRequestError as exc:
-        raise BadRequestError("request_invalid") from exc
-
-
-@router.get("/projects/{name}/workflow-status/episodes", response_model=EpisodeNextSteps)
-async def get_episode_next_steps(
-    name: str,
-    _t: Translator,
-    reads: ProjectReads,
-    current_user: CurrentUser,
-    episodes: Annotated[list[int] | None, Query()] = None,
-    cursor: str | None = None,
-):
-    """按账本顺序返回最多 32 集。可重复传 episodes 指定集号，或传上一页的 next_cursor 续读。已完成集的 next_action 为 null。"""
-
-    try:
-        manager = get_project_manager()
-        read = await reads.run(
-            (
-                "workflow-episodes-v3",
-                id(manager),
-                name,
-                current_user.id,
-                current_user.role,
-                tuple(sorted(episodes)) if episodes is not None else None,
-                cursor,
-            ),
-            lambda: asyncio.to_thread(WorkflowStateService(manager).read_episode_next_steps, name, episodes, cursor),
-        )
-        return present_episode_diagnostics(read.value, read.require_project(), _t)
-    except FileNotFoundError as exc:
-        raise NotFoundError("project_not_found", name=name) from exc
-    except WorkflowRequestError as exc:
-        raise BadRequestError("request_invalid") from exc
-
-
-@router.post("/projects/{name}/workflow-plan", response_model=WorkflowPlan)
-async def get_workflow_plan(
-    name: str, request: WorkflowPlanRequest, current_user: CurrentUser, _t: Translator, reads: ProjectReads
-):
-    """Return the side-effect-free plan for one transient workflow request."""
-
-    try:
-        manager = get_project_manager()
-        read = await workflow_plan_service.get_workflow_planner(manager, reads).read_plan(
-            name,
-            request,
-            user_id=current_user.id,
-            visibility=current_user.role,
-        )
-        return present_episode_diagnostics(read.value, read.require_project(), _t)
-    except FileNotFoundError as exc:
-        raise NotFoundError("project_not_found", name=name) from exc
-    except WorkflowRequestError as exc:
-        raise BadRequestError("request_invalid") from exc
-
-
 def _overview_media_paths(project: dict[str, Any]) -> set[str]:
     if project.get("content_mode") != "ad":
         return set()
@@ -250,11 +175,19 @@ def _overview_media_paths(project: dict[str, Any]) -> set[str]:
     return paths
 
 
+@router.get("/projects/{name}/pending-items")
+async def get_pending_items(name: str, current_user: CurrentUser) -> dict[str, list[PendingItem]]:
+    try:
+        return {"pending_items": await asyncio.to_thread(PendingItemsReader(get_project_manager()).read, name)}
+    except FileNotFoundError as exc:
+        raise NotFoundError("project_not_found", name=name) from exc
+
+
 @router.get("/projects/{name}/workspace", response_model=WorkspaceResponse)
 async def get_workspace(
     name: str,
     _t: Translator,
-    summaries: WorkflowStateServiceDep,
+    summaries: ProjectSummaryServiceDep,
     current_user: CurrentUser,
     coalescer: ProjectReads,
     episodes: Annotated[list[int] | None, Query()] = None,
@@ -286,15 +219,17 @@ async def get_workspace(
                 include_episodes=include_episodes,
                 media_paths=media_paths,
             )
-        except WorkflowRequestError as exc:
+        except ProjectSummaryRequestError as exc:
             raise BadRequestError("request_invalid") from exc
         summarized = perf_counter()
-        fingerprints = compute_asset_fingerprints(manager.get_project_path(name), media_paths)
+        project_dir = manager.get_project_path(name)
+        fingerprints = compute_asset_fingerprints(project_dir, media_paths)
         scanned = perf_counter()
         return (
             project,
             WorkspaceSummary.model_validate(summary, from_attributes=True),
             fingerprints,
+            visible_migration_report(project_dir),
             summarized - start,
             scanned - summarized,
         )
@@ -310,7 +245,7 @@ async def get_workspace(
         None if episodes is None else tuple(sorted(episodes)),
         include_episodes,
     )
-    project, data, fingerprints, summary_time, fingerprint_time = await coalescer.run(
+    project, data, fingerprints, report, summary_time, fingerprint_time = await coalescer.run(
         key, lambda: run_sync_transaction(read)
     )
 
@@ -321,7 +256,10 @@ async def get_workspace(
             summary["episodes_summary"] = None
         if data.repair_reason:
             summary["repair_reason"] = present_episode_diagnostics(data.repair_reason, project, _t)
-        response = JSONResponse({"project": project, "summary": summary, "asset_fingerprints": fingerprints})
+        payload = {"project": project, "summary": summary, "asset_fingerprints": fingerprints}
+        if report is not None:
+            payload["migration_report"] = report.public_payload()
+        response = JSONResponse(payload)
         logger.info(
             "workspace %s summary=%.4fs fingerprints=%.4fs serialization=%.4fs",
             name,
@@ -374,8 +312,8 @@ async def reset_agent_profile(name: str, _t: Translator):
 
 
 __all__ = [
-    "WorkflowStateServiceDep",
-    "get_workflow_state_service",
+    "ProjectSummaryServiceDep",
+    "get_project_summary_service",
     "merge_episode_summaries",
     "project_status_payload",
     "router",

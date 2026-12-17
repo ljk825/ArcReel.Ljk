@@ -35,6 +35,7 @@ from lib.project.project_migration_report import (
     extend_migration_report,
     visible_migration_report,
 )
+from lib.project.project_migrations.backups import archive_kept_copy_names
 from lib.project.project_migrations.runner import migrate_project_dir
 from lib.project.project_schema import (
     parse_supported_project_schema_version,
@@ -77,6 +78,12 @@ class ProjectArchiveService(ProjectArchiveExporter):
         *,
         scope: str = "full",
     ) -> tuple[Path, str]:
+        path, filename, _ = self.export_project_with_diagnostics(project_name, scope=scope)
+        return path, filename
+
+    def export_project_with_diagnostics(
+        self, project_name: str, *, scope: str = "full"
+    ) -> tuple[Path, str, ArchiveDiagnostics]:
         self._validate_scope(scope)
         if not self.project_manager.project_exists(project_name):
             raise FileNotFoundError(f"项目 '{project_name}' 不存在或未初始化")
@@ -90,7 +97,7 @@ class ProjectArchiveService(ProjectArchiveExporter):
 
         temp_dir: tempfile.TemporaryDirectory[str] | None = None
         try:
-            temp_dir, snapshot_dir, manifest, _ = self._prepare_export_snapshot(project_name, scope=scope)
+            temp_dir, snapshot_dir, manifest, diagnostics = self._prepare_export_snapshot(project_name, scope=scope)
             archived_links = self._archived_links(project_name, snapshot_dir, scope)
             if archived_links:
                 manifest[ARCHIVED_LINKS_KEY] = [link.to_payload() for link in archived_links]
@@ -115,14 +122,14 @@ class ProjectArchiveService(ProjectArchiveExporter):
                     scope=scope,
                 )
         except BaseException:
-            archive_path.unlink(missing_ok=True)  # hard-delete: temp -- 导出失败的半成品归档
+            archive_path.unlink(missing_ok=True)
             raise
         finally:
             if temp_dir is not None:
                 temp_dir.cleanup()
 
         download_name = f"{project_name}-{datetime.now().strftime('%Y%m%d-%H%M%S')}.zip"
-        return archive_path, download_name
+        return archive_path, download_name, diagnostics
 
     def import_project_archive(
         self,
@@ -193,8 +200,9 @@ class ProjectArchiveService(ProjectArchiveExporter):
                         if project_schema_uses_sqlite_history(staged_version):
                             source = staging_dir / "versions/versions.json"
                             SQLiteHistory(staging_dir).create(SQLiteHistory.read_exchange(source))
-                            source.unlink()  # hard-delete: temp -- exchange payload in import staging
-                        migrate_project_dir(staging_dir)
+                            source.unlink()
+                        with archive_kept_copy_names():
+                            migrate_project_dir(staging_dir)
                     except Exception as exc:
                         self._raise_migration_validation_error(diagnostics, exc)
                     self._repair_unit_mentions_tree(staging_dir, diagnostics)
@@ -236,7 +244,7 @@ class ProjectArchiveService(ProjectArchiveExporter):
                                 diagnostics=diagnostics,
                                 extra={
                                     "confirmation_required": True,
-                                    "migration_report": report.model_dump(mode="json"),
+                                    "migration_report": report.public_payload(),
                                     "episodes": self._ledger_titles(staging_dir),
                                 },
                             )

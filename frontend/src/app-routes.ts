@@ -1,27 +1,62 @@
-
 export const ROUTE_APP = "/app";
 export const ROUTE_APP_PROJECTS = "/app/projects";
 export const ROUTE_APP_SETTINGS = "/app/settings";
 export const ROUTE_APP_ASSETS = "/app/assets";
+export const ROUTE_APP_STUDIO = "/app/studio";
+export const MEMORY_FILE_PARAM = "file";
 
+/**
+ * 设置深链的目的地（`?section=`）。全局设置只有六页（SETTINGS_PAGES），供应商与 Agent 两页内含多个分区，
+ * 通用页内的 media-storage 保留原链接，focus=deleted-projects 定位到已删除项目；旧链接按 settingsPageOf() 落到所属页。
+ */
 export const SETTINGS_SECTIONS = [
+  "general",
+  "media-storage",
+  "appearance",
   "providers",
   "default-models",
-  "endpoints",
-  "media-storage",
   "asset-library",
+  "endpoints",
+  "market",
   "arcreel-agent",
   "mcp-servers",
   "agent-memory",
   "external-agent",
   "access-tokens",
-  "market",
   "usage",
-  "general",
-  "prompt-templates",
   "about",
 ] as const;
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
+
+export const SETTINGS_PAGES = ["general", "appearance", "providers", "agent", "usage", "about"] as const;
+export type SettingsPage = (typeof SETTINGS_PAGES)[number];
+
+const SETTINGS_SECTION_PAGE: Record<SettingsSection, SettingsPage> = {
+  general: "general",
+  "media-storage": "general",
+  appearance: "appearance",
+  providers: "providers",
+  "default-models": "providers",
+  "asset-library": "providers",
+  endpoints: "providers",
+  market: "providers",
+  "arcreel-agent": "agent",
+  "mcp-servers": "agent",
+  "agent-memory": "agent",
+  "external-agent": "agent",
+  "access-tokens": "agent",
+  usage: "usage",
+  about: "about",
+};
+
+export function settingsPageOf(section: SettingsSection): SettingsPage {
+  return SETTINGS_SECTION_PAGE[section];
+}
+
+export function parseSettingsSection(search: string): SettingsSection {
+  const value = new URLSearchParams(search).get("section");
+  return SETTINGS_SECTIONS.find((section) => section === value) ?? "general";
+}
 
 export function settingsSectionPath(section: SettingsSection, params: Record<string, string> = {}): string {
   return `${ROUTE_APP_SETTINGS}?${new URLSearchParams({ section, ...params }).toString()}`;
@@ -72,71 +107,5 @@ export function endpointSettingsPath(endpointKey?: string, options: { fromCustom
   return settingsSectionPath("endpoints", params);
 }
 
-export const APP_TOP_LEVEL_ROUTES = [ROUTE_APP, ROUTE_APP_PROJECTS, ROUTE_APP_SETTINGS, ROUTE_APP_ASSETS] as const;
-
-export const WORKSPACE_ROUTE_SETTINGS = "settings";
-
-export const PROJECT_SETTINGS_TABS = ["basics", "style", "models", "voice", "memory", "mcp", "files"] as const;
+export const PROJECT_SETTINGS_TABS = ["basics", "style", "models", "voice", "memory", "files"] as const;
 export type ProjectSettingsTab = (typeof PROJECT_SETTINGS_TABS)[number];
-
-const PROJECT_SETTINGS_TAB_ALIASES = new Map<string, ProjectSettingsTab>([["agent", "memory"]]);
-
-export function parseProjectSettingsTab(search: string): ProjectSettingsTab {
-  const value = new URLSearchParams(search).get("tab") ?? "";
-  return PROJECT_SETTINGS_TABS.find((tab) => tab === value) ?? PROJECT_SETTINGS_TAB_ALIASES.get(value) ?? "basics";
-}
-
-export function projectSettingsPath(
-  projectName: string,
-  tab?: ProjectSettingsTab,
-  params: Record<string, string> = {},
-): string {
-  const path = `${ROUTE_APP_PROJECTS}/${encodeURIComponent(projectName)}/${WORKSPACE_ROUTE_SETTINGS}`;
-  const query = new URLSearchParams({ ...(tab ? { tab } : {}), ...params }).toString();
-  return query ? `${path}?${query}` : path;
-}
-
-export function projectWorkspacePath(projectName: string, subpath = ""): string {
-  return `${ROUTE_APP_PROJECTS}/${encodeURIComponent(projectName)}${subpath === "/" ? "" : subpath}`;
-}
-
-export const WORKSPACE_ROUTE_CHARACTERS = "characters";
-export const WORKSPACE_ROUTE_SCENES = "scenes";
-export const WORKSPACE_ROUTE_PROPS = "props";
-export const WORKSPACE_ROUTE_PRODUCTS = "products";
-export const WORKSPACE_ROUTE_EPISODES = "episodes";
-export const WORKSPACE_ROUTE_FILES = "files";
-
-export const EPISODE_VIEW_PARAM = "view";
-export const EPISODE_VIEW_EDIT = "edit";
-export const EPISODE_VIEW_TIMELINE_PARAM = "tl";
-
-export function episodeEditViewPath(episode: number, timelineId?: string): string {
-  const query = new URLSearchParams({ [EPISODE_VIEW_PARAM]: EPISODE_VIEW_EDIT });
-  if (timelineId) query.set(EPISODE_VIEW_TIMELINE_PARAM, timelineId);
-  return `/${WORKSPACE_ROUTE_EPISODES}/${episode}?${query.toString()}`;
-}
-
-const WORKSPACE_STATIC_LEAF_ROUTES = [
-  WORKSPACE_ROUTE_SETTINGS,
-  WORKSPACE_ROUTE_EPISODES,
-  WORKSPACE_ROUTE_CHARACTERS,
-  WORKSPACE_ROUTE_SCENES,
-  WORKSPACE_ROUTE_PROPS,
-  WORKSPACE_ROUTE_PRODUCTS,
-  WORKSPACE_ROUTE_FILES,
-] as const;
-
-/**
- * `/app/projects/:projectName` 下真正有路由承接的子路径——`.../settings`
- * 是 router.tsx 里独立注册的 `ProjectSettingsPage` 全屏路由；其余是
- * `StudioCanvasRouter`（nest 路由）内层 `<Switch>` 实际注册的路由集合。
- * 内层 `<Switch>` 的兜底路由在画布内显示空状态；新手引导据此判断地址是否落在主界面内，
- * 未注册的子路径不算。
- * wouter 底层 regexparam 编译路由时带 `i` 标志（大小写不敏感），这里同步加
- * 上 `i`，否则大小写变体的合法路径会被本模式误判为未注册子路径。
- */
-export const APP_PROJECT_WORKSPACE_PATTERN = new RegExp(
-  `^${ROUTE_APP_PROJECTS}/[^/]+(/(?:${WORKSPACE_STATIC_LEAF_ROUTES.join("|")}|${WORKSPACE_ROUTE_EPISODES}/[^/]+))?$`,
-  "i",
-);

@@ -31,6 +31,7 @@ _STATUS: dict[str, int] = {"episode_not_found": 404}
 class CreateEpisodeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    if_empty: bool = False
     after: int | None = None
     title: Annotated[str, Field(max_length=200)] = ""
     hook: Annotated[str, Field(max_length=2000)] = ""
@@ -75,6 +76,7 @@ async def create_episode_endpoint(name: str, req: CreateEpisodeRequest, _t: Tran
         lambda manager: create_episode(
             manager,
             name,
+            if_empty=req.if_empty,
             after=req.after,
             title=req.title,
             hook=req.hook,
@@ -93,8 +95,8 @@ async def move_episode_endpoint(name: str, episode: int, req: MoveEpisodeRequest
 
 
 async def episode_has_active_tasks(project_name: str, episode: int) -> bool:
-    """这一集是否有排队或执行中的任务：任务的资源、剧本文件或载荷带这一集的集 ID。"""
-    return await episode_tasks_active(get_generation_queue(), project_name, episode)
+    """这一集及其剪辑时间线是否有排队或执行中的任务。"""
+    return await episode_tasks_active(get_generation_queue(), project_name, episode, projects=get_project_manager())
 
 
 @router.post("/projects/{name}/episodes/{episode}/delete", dependencies=[Depends(require_project_migration_ok)])

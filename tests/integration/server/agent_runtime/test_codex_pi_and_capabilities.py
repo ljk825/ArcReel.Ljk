@@ -28,7 +28,6 @@ from server.agent_runtime.drivers.codex import (
 from server.agent_runtime.drivers.pi import (
     PiDriver,
     PiSessionHandle,
-    build_pi_models_config,
     detect_local_arcreel_mcp_shadows,
     verify_arcreel_mcp_binding,
 )
@@ -39,7 +38,6 @@ from server.agent_runtime.usage_extraction import TurnUsageMeter
 from server.http.auth import CurrentUserInfo, get_current_user
 from server.http.error_handlers import register_error_handlers
 from server.routers.agent import assistant
-from tests.factories import make_translator
 from tests.fakes import bind_session_factory
 
 
@@ -112,7 +110,7 @@ for line in sys.stdin:
     elif method == "config/read":
         send({{"id": req_id, "result": {{"config": {{"mcp_servers": {{"arcreel": {{"enabled": True}}, "host_extra": {{"enabled": True}}}}}}}}}})
     elif method in ("thread/start", "thread/resume", "thread/fork"):
-        send({{"id": req_id, "result": {{"thread": {{"id": "codex-thread-1"}}}}}})
+        send({{"id": req_id, "result": {{"thread": {{"id": "codex-thread-1"}}, "approvalsReviewer": msg["params"].get("approvalsReviewer")}}}})
     elif method == "turn/start":
         send({{"id": req_id, "result": {{"turn": {{"id": "turn-1"}}}}}})
         send({{"method": "turn/started", "params": {{"turn": {{"id": "turn-1"}}}}}})
@@ -136,7 +134,12 @@ for line in sys.stdin:
 
 
 def _make_pi_stub(
-    tmp_path: Path, capture_path: Path, *, reported_url: str | None = None, shadowed: bool = False
+    tmp_path: Path,
+    capture_path: Path,
+    *,
+    version: str = "pi 0.73.1-stub",
+    reported_url: str | None = None,
+    shadowed: bool = False,
 ) -> Path:
     script = f"""#!{sys.executable}
 import json, os, sys
@@ -146,7 +149,7 @@ override_url = {reported_url!r}
 override_shadowed = {shadowed!r}
 args = sys.argv[1:]
 if args == ["--version"]:
-    print("pi 0.73.1-stub")
+    print({version!r})
     raise SystemExit(0)
 
 cfg_path = os.environ.get("ARCREEL_PI_BRIDGE_CONFIG_PATH")
@@ -209,7 +212,7 @@ for line in sys.stdin:
             "id": "ui-apr-1",
             "method": "select",
             "title": "__ARCREEL_APPROVAL__:" + json.dumps({{"tool_name": "bash", "tool_call_id": "tc-1", "tool_input": {{"command": "echo hi"}}}}),
-            "options": ["allow_once", "allow_session", "allow_always", "deny"],
+            "options": ["allow_once", "deny"],
         }})
         apr_resp = json.loads(sys.stdin.readline())
         record["commands"].append(apr_resp)
@@ -280,8 +283,9 @@ def test_codex_independent_policy_mapping_and_fail_closed(tmp_path: Path) -> Non
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("mode", "reviewer"), [("full-access", "user"), ("auto", "auto_review")])
 async def test_codex_driver_api_isolation_elicitation_and_review_mcp_isolation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode, reviewer
 ) -> None:
     monkeypatch.setenv("AUTH_PASSWORD", "super-secret-auth-pw")
     monkeypatch.setenv("DATABASE_URL", "postgresql://secret:pw@localhost/arcreel")
@@ -325,7 +329,7 @@ async def test_codex_driver_api_isolation_elicitation_and_review_mcp_isolation(
         role="main",
         api_binding=binding,
         model="gpt-5.4",
-        permission_mode="full-access",
+        permission_mode=mode,
         mcp_url="http://127.0.0.1:18888/mcp",
         mcp_bearer_token="arcreel-sess-token-codex",
         on_approval=on_approval,
@@ -360,10 +364,13 @@ async def test_codex_driver_api_isolation_elicitation_and_review_mcp_isolation(
     assert "sk-openai-responses-secret" not in " ".join(captured["args"])
     assert "arcreel-sess-token-codex" not in " ".join(captured["args"])
 
-    assert len(approvals) == 1
-    assert approvals[0].category == "mcp_elicitation"
+    for method in ("thread/start", "turn/start"):
+        params = next(item["params"] for item in captured["rpc"] if item.get("method") == method)
+        assert params["approvalsReviewer"] == reviewer
+    assert len(approvals) == (2 if mode == "auto" else 1)
+    assert approvals[-1].category == "mcp_elicitation"
     tool_approval_reply = next(r for r in captured["rpc"] if r.get("id") == 9000)
-    assert tool_approval_reply["result"] == {"action": "accept", "_meta": {"persist": "session"}}
+    assert tool_approval_reply["result"] == {"action": "accept"}
     assert len(questions) == 1
 
     probe = await driver.probe_auth(cli_path=str(fake_codex))
@@ -399,7 +406,7 @@ async def test_codex_driver_api_isolation_elicitation_and_review_mcp_isolation(
 
 
 @pytest.mark.asyncio
-async def test_codex_rewrite_rejected_before_native_fork(
+async def test_codex_rewrite_hands_off_clean_history_to_fresh_thread(
     tmp_path: Path, file_db_factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bind_session_factory(monkeypatch, file_db_factory)
@@ -422,10 +429,10 @@ async def test_codex_rewrite_rejected_before_native_fork(
     await service.event_log_store.append(
         origin.id,
         [
-            {"type": "user", "uuid": "u1"},
+            {"type": "user", "uuid": "u1", "content": "kept"},
             {"type": "assistant", "uuid": "a1"},
             {"type": "user", "uuid": "u2"},
-            {"type": "assistant", "uuid": "a2"},
+            {"type": "assistant", "uuid": "a2", "content": "discarded"},
         ],
     )
     monkeypatch.setattr(assistant, "assistant_service", service)
@@ -440,11 +447,16 @@ async def test_codex_rewrite_rejected_before_native_fork(
                 headers={"Accept-Language": "en"},
                 json={"anchor_entry_uuid": "u2", "content": "revised prompt"},
             )
-        assert response.status_code == 422
-        assert response.json()["detail"] == make_translator("en")(
-            "agent_capability_unsupported_native_fork", engine="codex"
-        )
-        assert not capture.exists()
+        assert response.status_code == 200
+        rpc = json.loads(capture.read_text())["rpc"]
+        methods = [msg.get("method") for msg in rpc]
+        assert "thread/start" in methods
+        assert "thread/resume" not in methods
+        prompt = next(msg["params"]["input"] for msg in rpc if msg.get("method") == "turn/start")
+        assert "kept" in str(prompt)
+        assert "revised prompt" in str(prompt)
+        assert "discarded" not in str(prompt)
+        assert (await service.get_session(origin.id)).archived_readonly
     finally:
         await service.shutdown()
 
@@ -514,8 +526,11 @@ async def test_codex_oauth_poll_redacts_upstream_error(tmp_path: Path, failure_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("version", "key_ref"), [("pi 0.73.1-stub", "ARCREEL_PI_API_KEY"), ("1.10.0", "$ARCREEL_PI_API_KEY"), ("", None)]
+)
 async def test_pi_driver_extension_injection_anti_shadowing_and_isolation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, version: str, key_ref: str | None
 ) -> None:
     monkeypatch.setenv("AUTH_PASSWORD", "super-secret-auth-pw")
     monkeypatch.setenv("DATABASE_URL", "sqlite:///secret.db")
@@ -531,28 +546,19 @@ async def test_pi_driver_extension_injection_anti_shadowing_and_isolation(
     )
     assert len(detect_local_arcreel_mcp_shadows(project_cwd)) == 1
 
-    models_cfg = build_pi_models_config(
-        protocol="openai_chat",
-        base_url="http://127.0.0.1:9922/v1/chat/completions",
-        model_ids=["gpt-4o-mini"],
-    )
-    assert models_cfg["providers"]["arcreel"]["api"] == "openai-completions"
-    assert models_cfg["providers"]["arcreel"]["apiKey"] == "ARCREEL_PI_API_KEY"
-    assert models_cfg["providers"]["arcreel"]["baseUrl"] == "http://127.0.0.1:9922/v1"
-
     binding = UpstreamApiBinding(
         provider_id="custom-77",
         credential_type="custom",
         credential_id=77,
         wire_protocol="openai_chat",
-        base_url="http://127.0.0.1:9922/v1",
+        base_url="http://127.0.0.1:9922/v1/chat/completions",
         api_key="sk-pi-gateway-secret",
         billing_mode="metered",
         state_namespace="cred-c-77",
     )
 
     capture = tmp_path / "pi-capture.json"
-    fake_pi = _make_pi_stub(tmp_path, capture)
+    fake_pi = _make_pi_stub(tmp_path, capture, version=version)
     approvals: list[ApprovalRequest] = []
     questions: list[dict[str, Any]] = []
 
@@ -581,8 +587,13 @@ async def test_pi_driver_extension_injection_anti_shadowing_and_isolation(
         on_question=on_question,
     )
     handle = await driver.open_session(spec)
-    await handle.start()
     try:
+        if key_ref is None:
+            with pytest.raises(EngineConnectionError, match="--version"):
+                await handle.start()
+            assert not capture.exists()
+            return
+        await handle.start()
         assert handle.verified_mcp_binding is not None
         assert handle.verified_mcp_binding["url"] == "http://127.0.0.1:18889/mcp"
         await handle.send_message("hello pi", message_uuid="u-pi-1")
@@ -604,6 +615,10 @@ async def test_pi_driver_extension_injection_anti_shadowing_and_isolation(
     assert "DATABASE_URL" not in captured["env"]
     assert "KLING_API_KEY" not in captured["env"]
     assert captured["env"]["ARCREEL_PI_API_KEY"] == "sk-pi-gateway-secret"
+    provider = json.loads(captured["models_text"])["providers"]["arcreel"]
+    assert provider["api"] == "openai-completions"
+    assert provider["apiKey"] == key_ref
+    assert provider["baseUrl"] == "http://127.0.0.1:9922/v1"
     assert "sk-pi-gateway-secret" not in captured["models_text"]
     assert "arcreel-sess-token-pi" not in json.dumps(captured["bridge_cfg"])
     assert not Path(captured["env"]["PI_CODING_AGENT_DIR"]).is_relative_to((Path.home() / ".pi").resolve())
@@ -848,7 +863,7 @@ async def test_codex_steered_message_reports_acceptance_for_queue_settlement(tmp
 
     handle = _codex_handle_with_rpc(tmp_path, _rpc)
     handle._active_turn_id = "turn-live"
-    await handle.send_message("also do this", message_uuid="msg-steer")
+    await handle.send_message("also do this", message_uuid="msg-steer", priority="now")
 
     assert calls == ["turn/steer"]
     assert _drain(handle) == [{"type": "command_lifecycle", "command_uuid": "msg-steer", "state": "accepted"}]
@@ -891,8 +906,8 @@ async def test_pi_queued_input_settles_when_pi_dequeues_it(tmp_path: Path) -> No
     handle._event_queue.get_nowait()
 
     await handle.send_message("first follow-up", message_uuid="q-1")
-    await handle.send_message("second follow-up", message_uuid="q-2")
-    assert [cmd["streamingBehavior"] for cmd in sent] == ["followUp", "followUp"]
+    await handle.send_message("second follow-up", message_uuid="q-2", priority="now")
+    assert [cmd["streamingBehavior"] for cmd in sent] == ["followUp", "steer"]
     assert handle._event_queue.empty()
 
     handle._handle_pi_event(

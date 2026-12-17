@@ -4,7 +4,7 @@
 让前端不必靠轮询才发现任务结束。事件走 ``project_change_hints`` 的 batch 总线，
 与其它项目变更同一条 SSE（``/projects/{name}/events/stream``），不新增连接。
 
-这些变更是**刷新信号**而非实体变更：``important=False`` + ``focus=None``，
+这些变更是**刷新信号**而非实体变更：``important=False``，
 前端据此不弹通知、不触发聚焦跳转，只用来重拉任务列表与受影响的画布数据。
 """
 
@@ -12,7 +12,8 @@ import logging
 from collections.abc import Iterable
 from typing import Any
 
-from lib.project.project_change_hints import emit_project_change_batch
+from lib.project.focus import WorkerSource
+from lib.project.project_change_hints import change_origin, emit_project_change_batch
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +43,6 @@ def build_task_terminal_change(event: dict[str, Any]) -> dict[str, Any] | None:
         "action": action,
         "entity_id": task_id,
         "label": task_id,
-        "focus": None,
         "important": False,
         "task_type": str(event.get("task_type") or ""),
     }
@@ -69,6 +69,8 @@ def emit_task_terminal_events(events: Iterable[dict[str, Any]]) -> None:
 
     for project_name, changes in by_project.items():
         try:
-            emit_project_change_batch(project_name, changes)
+            task_id = changes[0]["entity_id"] if len(changes) == 1 else None
+            with change_origin(WorkerSource(task_id=task_id)):
+                emit_project_change_batch(project_name, changes, source="worker")
         except Exception:
             logger.exception("发送任务终态项目事件失败 project=%s count=%d", project_name, len(changes))

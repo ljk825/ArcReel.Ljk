@@ -8,6 +8,9 @@ from typing import Any
 
 import pytest
 
+from lib.backends.http_status_errors import TextWaitTimeout
+from lib.config.resolver import NoAvailableProviderError
+from lib.i18n.zh import errors as zh_errors
 from lib.project.project_manager import ProjectManager
 from lib.project.project_migration_failure import record_migration_failure
 from server.services.project import entry as entry_module
@@ -19,6 +22,7 @@ from server.services.project.entry import (
     upload_source,
 )
 from server.services.runtime import CallerContext, NoArguments, ProjectScope, Services, ToolRequest
+from tests.fakes import use_text_generator
 
 
 class _Unused:
@@ -28,7 +32,6 @@ class _Unused:
 def _services(tmp_path: Path) -> Services:
     return Services(
         projects=ProjectManager(tmp_path / "projects"),
-        workflow_planner=_Unused(),
         capabilities=_Unused(),
     )
 
@@ -41,7 +44,6 @@ async def test_create_project_rolls_back_when_metadata_initialization_fails(tmp_
     projects_root = tmp_path / "projects"
     services = Services(
         projects=FailingMetadataProjectManager(projects_root),
-        workflow_planner=_Unused(),
         capabilities=_Unused(),
     )
     request = ToolRequest(
@@ -74,7 +76,6 @@ async def test_create_project_settles_publication_before_propagating_cancellatio
     projects = BlockingMetadataProjectManager(tmp_path / "projects")
     services = Services(
         projects=projects,
-        workflow_planner=_Unused(),
         capabilities=_Unused(),
     )
     caller = CallerContext(user_id="test", source="mcp")
@@ -145,7 +146,6 @@ async def test_upload_source_settles_write_before_propagating_cancellation(tmp_p
     projects.create_project_metadata("demo", "Demo")
     services = Services(
         projects=projects,
-        workflow_planner=_Unused(),
         capabilities=_Unused(),
     )
     task = asyncio.create_task(
@@ -175,6 +175,32 @@ def _uploadable_project(tmp_path: Path) -> tuple[Services, ProjectScope]:
     services.projects.create_project("demo")
     services.projects.create_project_metadata("demo", "Demo")
     return services, ProjectScope(project_name="demo", data_root=services.projects.data_root)
+
+
+@pytest.mark.parametrize(
+    ("error", "key"),
+    [
+        (NoAvailableProviderError("/secret/config", media_type="text"), "text_default_model_not_set"),
+        (TextWaitTimeout(), "text_wait_timeout"),
+        (RuntimeError("/secret/config"), "overview_generation_failed"),
+    ],
+)
+async def test_upload_source_keeps_text_and_reports_overview_failure(tmp_path, monkeypatch, error, key):
+    services, scope = _uploadable_project(tmp_path)
+
+    async def fail(*args, **kwargs):
+        raise error
+
+    use_text_generator(monkeypatch, fail)
+    outcome = await upload_source(
+        ToolRequest(UploadSourceRequest(filename="novel.txt", content="正文")),
+        scope,
+        CallerContext(user_id="test", source="mcp"),
+        services,
+    )
+    assert outcome.value, outcome.problem
+    assert (services.projects.get_project_path("demo") / outcome.value["path"]).read_text(encoding="utf-8") == "正文"
+    assert outcome.value["overview_error"] == zh_errors.MESSAGES[key]
 
 
 async def test_upload_source_cleans_temporary_file_when_write_fails(tmp_path: Path, monkeypatch) -> None:
@@ -214,68 +240,6 @@ async def test_upload_source_cleans_temporary_file_when_write_fails(tmp_path: Pa
     assert not tracked["path"].exists()
 
 
-async def test_reset_episode_planning_settles_real_write_before_propagating_cancellation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """取消 reset_episode_planning 时，已进入真实落盘阶段的事务必须写完再传播 CancelledError。"""
-    from server.services.episodes.planning import ResetEpisodePlanningRequest, reset_episode_planning
-    from tests.factories import register_project_sources
-
-    services = _services(tmp_path)
-    services.projects.create_project("demo")
-    services.projects.create_project_metadata("demo", "Demo")
-    register_project_sources(services.projects, "demo", whole_source={"novel.txt": "第一章。\n"})
-    project_path = services.projects.get_project_path("demo")
-    (project_path / "source" / "episode_1.txt").write_text("第一章。\n", encoding="utf-8")
-    project = services.projects.load_project("demo")
-    project["episodes"] = [
-        {
-            "episode": 1,
-            "title": "EP1",
-            "script_file": "scripts/episode_1.json",
-            "source_origin": "whole_source",
-            "source_range": {"source_file": "source/novel.txt", "start": 0, "end": len("第一章。\n")},
-            "ledger_status": "planned",
-        }
-    ]
-    services.projects.save_project("demo", project)
-    scope = ProjectScope(project_name="demo", data_root=services.projects.data_root)
-    caller = CallerContext(user_id="test", source="mcp")
-
-    import lib.project.project_store as project_store_module
-
-    started = threading.Event()
-    release = threading.Event()
-    finished = threading.Event()
-    orig_write = project_store_module.atomic_write_json
-
-    def _pausing_write(path: Path, data: Any) -> None:
-        if path.name == "project.json" and not started.is_set():
-            started.set()
-            release.wait(timeout=10)
-            orig_write(path, data)
-            finished.set()
-            return
-        orig_write(path, data)
-
-    monkeypatch.setattr(project_store_module, "atomic_write_json", _pausing_write)
-    task = asyncio.create_task(
-        reset_episode_planning(ToolRequest(ResetEpisodePlanningRequest()), scope, caller, services)
-    )
-    try:
-        assert await asyncio.to_thread(started.wait, 10)
-        task.cancel()
-        await asyncio.sleep(0)
-        assert not task.done()
-    finally:
-        release.set()
-        results = await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=10)
-
-    assert isinstance(results[0], asyncio.CancelledError)
-    assert finished.is_set()
-    assert services.projects.load_project("demo")["episodes"] == []
-
-
 async def test_rename_asset_settles_real_write_before_propagating_cancellation(
     tmp_path: Path, file_db_factory: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -287,7 +251,7 @@ async def test_rename_asset_settles_real_write_before_propagating_cancellation(
     pm.create_project("demo")
     pm.create_project_metadata("demo", "Demo")
     pm.add_character("demo", "Alice", "old")
-    services = Services(projects=pm, workflow_planner=_Unused(), capabilities=_Unused(), sessions=file_db_factory)
+    services = Services(projects=pm, capabilities=_Unused(), sessions=file_db_factory)
     scope = ProjectScope(project_name="demo", data_root=pm.data_root)
     caller = CallerContext(user_id="test", source="mcp")
 

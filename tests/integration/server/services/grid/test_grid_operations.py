@@ -70,7 +70,6 @@ async def test_generate_grid_wait_timeout_is_reported_as_interrupted_not_failed(
     from lib.generation.generation_queue_client import TaskWaitTimeoutError
 
     fake_ctx.pm.project_payload["generation_mode"] = "storyboard"
-    fake_ctx.pm.project_payload["grid_storyboard"] = True
     fake_ctx.pm.script_payload["segments"] = [
         {"segment_id": f"E1S0{i}", "image_prompt": "p", "segment_break": False} for i in range(1, 5)
     ]
@@ -100,7 +99,6 @@ async def test_generate_grid_wait_timeout_is_reported_as_interrupted_not_failed(
 def _enable_grid(fake_ctx: ToolHarness, *, groups: int = 1, per_group: int = 4) -> list[str]:
     """开启宫格装配并铺 ``groups`` 个分组的分镜，返回分镜 ID。"""
     fake_ctx.pm.project_payload["generation_mode"] = "storyboard"
-    fake_ctx.pm.project_payload["grid_storyboard"] = True
     segments = [
         {
             "segment_id": f"E1S{g * per_group + i + 1:02d}",
@@ -136,6 +134,22 @@ def _saved_grid(fake_ctx: ToolHarness, scene_ids: list[str], *, status: str) -> 
         gm.image_path(grid.id).write_bytes(b"png")
     gm.save(grid)
     return grid
+
+
+async def test_regenerate_grid_rejects_mixed_models_before_reset(fake_ctx: ToolHarness) -> None:
+    from dataclasses import replace
+
+    from lib.script.grid.grid_manager import GridManager
+
+    fake_ctx.caller = replace(fake_ctx.caller, source="mcp", batch_waiter=None)
+    grid = _saved_grid(fake_ctx, _enable_grid(fake_ctx), status="failed")
+    fake_ctx.pm.script_payload["segments"][1]["image_model"] = "openai/gpt-image-2"
+
+    out = await run_declared_tool("regenerate_grid", fake_ctx, {"grid_id": grid.id})
+
+    assert out.problem is not None
+    assert out.problem.code == "grid_image_model_mismatch"
+    assert GridManager(fake_ctx.project_path).get(grid.id) == grid
 
 
 def _queue_backed_enqueue(fake_ctx: ToolHarness, enqueued: list[str]):

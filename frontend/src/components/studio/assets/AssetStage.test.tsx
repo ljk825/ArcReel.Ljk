@@ -1,0 +1,281 @@
+import { useState } from "react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, expect, it, vi } from "vitest";
+import { API } from "@/api";
+import { useAppStore } from "@/stores/app-store";
+import { useProjectsStore } from "@/stores/projects-store";
+import { createDeferred } from "@/test/deferred";
+import { makeTask, makeWorkspaceResponse } from "@/test/factories";
+import { seedTasks } from "@/test/task-state";
+import type { AssetSheetStatusRow, ProjectData } from "@/types";
+import { planStudioLayout } from "../layout/plan-layout";
+import { StudioContext } from "../studio-context";
+import { parseStudioLocation } from "../studio-location";
+import { AssetStage } from "./AssetStage";
+
+function Stage({ search }: { search: string }) {
+  const [location, go] = useState(() => parseStudioLocation("/app/studio/demo/assets", search)!);
+  const layout = planStudioLayout({ viewportWidth: 1600, rootFontSize: 14, stage: "assets", inspectorKind: "detail",
+    wideStage: false, agentOpen: false, sidebarPreference: "auto", inspectorDrawerOpen: false });
+  return <StudioContext.Provider value={{ location, go, layout, openFocus: vi.fn(), openNotification: vi.fn(),
+    canReturn: false, returnToOrigin: vi.fn(), dismissReturn: vi.fn(), openSession: vi.fn(), closeAgent: vi.fn() }}>
+    <AssetStage>{(catalog, inspector) => <>{catalog}{inspector}</>}</AssetStage>
+  </StudioContext.Provider>;
+}
+
+function openStage(overrides: Partial<ProjectData> = {}, assets: AssetSheetStatusRow[] = [], search = "?asset=character:林夕/便装") {
+  const project: ProjectData = {
+    title: "Demo", content_mode: "drama", style: "Anime", episodes: [], scenes: {}, props: {},
+    characters: {
+      林夕: {
+        description: "少女", character_sheet: "characters/林夕.png",
+        derivatives: { 便装: { description: "白衣", character_sheet: "characters/林夕/便装.png" }, 战甲: { description: "黑甲" } },
+      },
+      苏白: { description: "剑客", derivatives: { 便装: { description: "布衣" } } },
+    },
+    ...overrides,
+  };
+  useProjectsStore.setState({ currentProjectName: "demo", currentProjectData: structuredClone(project) });
+  vi.spyOn(API, "getVersions").mockResolvedValue({ resource_type: "characters", resource_id: "林夕", versions: [], current_version: 0 });
+  vi.spyOn(API, "getAssetSheetStatus").mockResolvedValue({ assets });
+  vi.spyOn(API, "estimateGeneration").mockResolvedValue({ targets: [], skipped: [], estimated_cost: null, unpriced_count: 0 });
+  render(<Stage search={search} />);
+  return project;
+}
+
+afterEach(() => {
+  seedTasks([]);
+  vi.restoreAllMocks();
+  useProjectsStore.setState(useProjectsStore.getInitialState(), true);
+  useAppStore.setState(useAppStore.getInitialState(), true);
+});
+
+it("造型重生成核对影响期间角色被占用，停止提交", async () => {
+  const impact = createDeferred<Awaited<ReturnType<typeof API.getAssetRegenerationImpact>>>();
+  vi.spyOn(API, "getAssetRegenerationImpact").mockReturnValue(impact.promise);
+  const submit = vi.spyOn(API, "submitGeneration").mockRejectedValue(new Error("unexpected submit"));
+  openStage();
+  fireEvent.click(await screen.findByRole("button", { name: /重新生成 · 价格未知/ }));
+  await act(async () => {
+    seedTasks([makeTask({ project_name: "demo", task_type: "character", resource_id: "林夕", status: "running" })]);
+    impact.resolve({ stale: false, storyboards: 0, videos: 0, derivatives: 0 });
+  });
+  expect(useAppStore.getState().toast?.text).toBe("生成或编辑进行中，暂无法修改造型");
+  expect(submit).not.toHaveBeenCalled();
+});
+
+it.each(["林夕/便装", "林夕/战甲", "苏白/便装"])("造型改名在刷新成功后只跟随仍选中的原造型，当前选中 %s", async (selection) => {
+  const project = openStage();
+  const rename = createDeferred<{ success: boolean }>();
+  const refresh = createDeferred<ReturnType<typeof makeWorkspaceResponse>>();
+  vi.spyOn(API, "renameCharacterDerivative").mockReturnValue(rename.promise);
+  vi.spyOn(API, "getWorkspace").mockReturnValue(refresh.promise);
+  await userEvent.click(screen.getByRole("button", { name: "「便装」的更多操作" }));
+  await userEvent.click(await screen.findByRole("menuitem", { name: "重命名造型" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "「便装」的新名称" }), { target: { value: "白衣" } });
+  fireEvent.click(screen.getByRole("button", { name: "确认重命名" }));
+  if (selection === "林夕/战甲") fireEvent.click(screen.getByRole("button", { name: "战甲" }));
+  if (selection === "苏白/便装") {
+    fireEvent.click(screen.getByRole("button", { name: "苏白" }));
+    fireEvent.click(screen.getByRole("button", { name: "便装" }));
+  }
+  await act(async () => rename.resolve({ success: true }));
+  expect.soft(screen.queryByRole("button", { name: selection })).toBeInTheDocument();
+  const looks = project.characters.林夕.derivatives!;
+  looks.白衣 = looks.便装;
+  delete looks.便装;
+  await act(async () => refresh.resolve(makeWorkspaceResponse(project)));
+  expect(screen.getByRole("button", { name: selection === "林夕/便装" ? "林夕/白衣" : selection })).toBeInTheDocument();
+});
+
+it("删除造型后刷新失败仍停留在原选择", async () => {
+  openStage();
+  vi.spyOn(API, "deleteCharacterDerivative").mockResolvedValue({ success: true });
+  vi.spyOn(API, "getWorkspace").mockRejectedValue(new Error("offline"));
+  await userEvent.click(screen.getByRole("button", { name: "「便装」的更多操作" }));
+  await userEvent.click(await screen.findByRole("menuitem", { name: "删除" }));
+  await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "删除" }));
+  expect(useAppStore.getState().toast?.text).toContain("刷新失败");
+  expect(screen.getByRole("button", { name: "便装", pressed: true })).toBeInTheDocument();
+});
+
+async function startImport() {
+  const items = ["小雨", "小风", "小雪"].map((name, index) => ({ name, id: `asset-${index}`, type: "character" as const,
+    description: "", voice_style: "", image_path: null, audio_path: null, source_project: null, updated_at: null, derivatives: [] }));
+  vi.spyOn(API, "listAssets").mockResolvedValue({ items, total: 3, counts: { character: 3, scene: 0, prop: 0 } });
+  const response = createDeferred<Awaited<ReturnType<typeof API.applyAssetsToProject>>>();
+  vi.spyOn(API, "applyAssetsToProject").mockReturnValue(response.promise);
+  const group = within(screen.getByRole("region", { name: "角色" }));
+  const open = () => fireEvent.click(group.getByRole("button", { name: "从库导入" }));
+  open();
+  for (const { name } of items) fireEvent.click(await screen.findByRole("button", { name }));
+  fireEvent.click(screen.getByRole("button", { name: "导入 3 个" }));
+  const succeeded = items.map(({ name, id }) => ({ name, id }));
+  return { group, open, response, succeeded };
+}
+
+it("离开资产页后，全成功的导入也能从通知返回提交项目", async () => {
+  const project = openStage();
+  const { response, succeeded } = await startImport();
+  cleanup();
+  useProjectsStore.getState().setCurrentProject("other", project);
+  const refresh = vi.spyOn(API, "getWorkspace").mockResolvedValue(makeWorkspaceResponse(project));
+  await act(async () => response.resolve({ succeeded, skipped: [], failed: [] }));
+  const { toast, workspaceNotifications } = useAppStore.getState();
+  expect(workspaceNotifications[0]?.text).toContain("小雨");
+  expect(toast?.action).toBeDefined();
+  expect(refresh).not.toHaveBeenCalled();
+  expect(useProjectsStore.getState().currentProjectName).toBe("other");
+});
+
+it("导入刷新已更新资产后切集，通知仍列出成功项并可返回", async () => {
+  const project = openStage();
+  const { response, succeeded } = await startImport();
+  cleanup();
+  const store = useProjectsStore.getState();
+  const reread = createDeferred<null>();
+  vi.spyOn(API, "getScript").mockResolvedValueOnce(null).mockReturnValueOnce(reread.promise).mockResolvedValue(null);
+  await store.loadEpisodeScript("demo", 1, "episode_1.json");
+  project.episodes = [{ episode: 1, title: "EP1", script_file: "episode_1.json", script_status: "generated" }];
+  for (const { name } of succeeded) project.characters[name] = { description: "" };
+  vi.spyOn(API, "getWorkspace").mockResolvedValue(makeWorkspaceResponse(project));
+  await act(async () => response.resolve({ succeeded, skipped: [], failed: [] }));
+  expect(useProjectsStore.getState().currentProjectData?.characters.小雨).toBeDefined();
+  await store.loadEpisodeScript("demo", 2, "episode_2.json");
+  await act(async () => reread.resolve(null));
+  const { toast, workspaceNotifications } = useAppStore.getState();
+  expect(workspaceNotifications[0]?.text).toContain("小雨");
+  expect(toast?.action).toBeDefined();
+});
+
+it("部分导入时显示跳过项与失败原因，重新选择时已导入项不可再选", async () => {
+  const project = openStage();
+  const { group, open, response } = await startImport();
+  project.characters.小雨 = { description: "" };
+  project.characters.小风 = { description: "" };
+  vi.spyOn(API, "getWorkspace").mockResolvedValue(makeWorkspaceResponse(project));
+  await act(async () => response.resolve({
+    succeeded: [{ id: "asset-0", name: "小雨" }], skipped: [{ id: "asset-1", name: "小风" }],
+    failed: [{ id: "asset-2", reason: "not_found" }],
+  }));
+  expect(await group.findByRole("button", { name: "小雨" })).toBeInTheDocument();
+  const receipt = useAppStore.getState().workspaceNotifications[0]?.text;
+  expect(receipt).toEqual(expect.stringMatching(/小风.*没有改动\n.*asset-2.*找不到/));
+  open();
+  expect(await screen.findByRole("button", { name: /小雨.*已在项目/, pressed: false })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "导入 0 个" })).toBeDisabled();
+});
+
+it("分集按播出位置区分同名和无标题的集，补图仍指向稳定集号", async () => {
+  openStage({ episodes: [
+    { episode: 8, title: "开场", script_file: "episode_8.json" },
+    { episode: 4, title: "开场", script_file: "episode_4.json" },
+    { episode: 2, title: "", script_file: "episode_2.json" },
+  ] });
+  const picker = screen.getByRole("combobox", { name: "分集" });
+  await userEvent.click(picker);
+  expect(await screen.findByRole("option", { name: "第 1 集 · 开场" })).toBeVisible();
+  expect(screen.getByRole("option", { name: "第 3 集" })).toBeVisible();
+  await userEvent.click(screen.getByRole("option", { name: "第 2 集 · 开场" }));
+  expect(picker).toHaveTextContent("第 2 集 · 开场");
+  expect(API.estimateGeneration).toHaveBeenCalledWith("demo", expect.objectContaining({ episode_id: 4 }), expect.anything());
+});
+
+it("重生成前对照草稿与已保存描述，取消后不改图", async () => {
+  vi.spyOn(API, "getAssetRegenerationImpact").mockResolvedValue({ stale: true, storyboards: 3, videos: 2, derivatives: 1 });
+  const submit = vi.spyOn(API, "submitGeneration");
+  openStage();
+  fireEvent.change(screen.getByRole("textbox", { name: "描述" }), { target: { value: "红衣少女" } });
+  await userEvent.click(await screen.findByRole("button", { name: /保存并生成 · 价格未知/ }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog).toHaveTextContent("3 张分镜图、2 段视频");
+  expect(dialog).toHaveTextContent("1 张造型设定图");
+  expect(within(dialog).getByText("少女")).toBeVisible();
+  expect(within(dialog).getByText("红衣少女")).toBeVisible();
+  await userEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+  expect(submit).not.toHaveBeenCalled();
+  expect(screen.getByRole("textbox", { name: "描述" })).toHaveValue("红衣少女");
+});
+
+it("项目进度沿用可用基础图计数，分集仍展示造型的出场镜头", async () => {
+  const base = { asset_type: "character", description_missing: false, image_to_image: false, derivative: null } as const;
+  openStage({
+    episodes: [{ episode: 8, title: "开场", script_file: "episode_8.json" }],
+    status: {
+      needs_repair: false, repair_reason: null, source_remaining: false,
+      episodes_summary: { total: 1, scripted: 1, in_production: 0, completed: 0 },
+      assets: { character: { available: 1, stale: 1, total: 2 } },
+    },
+  }, [
+    { ...base, name: "林夕", unit_id: "character/林夕", status: "stale" },
+    { ...base, name: "苏白", unit_id: "character/苏白", status: "missing" },
+    { ...base, name: "林夕", unit_id: "character/林夕/便装", derivative: "便装", status: "current",
+      appearances: ["S1", "S2"].map(shot_id => ({ episode_id: 8, shot_id, storyboard: null })) },
+  ]);
+  expect(await screen.findByRole("button", { name: "第 1 集 · S2" })).toBeInTheDocument();
+  expect(screen.getByText("1/2")).toBeVisible();
+  expect(screen.getByText("第 1 集")).toBeVisible();
+  await userEvent.click(screen.getByRole("combobox", { name: "按设定图状态筛选" }));
+  await userEvent.click(await screen.findByRole("option", { name: "待生成" }));
+  const group = within(screen.getByRole("region", { name: "角色" }));
+  expect(group.queryByRole("button", { name: "林夕" })).not.toBeInTheDocument();
+  const submit = vi.spyOn(API, "submitGeneration").mockRejectedValue(new Error("offline"));
+  await userEvent.click(group.getByRole("button", { name: "生成设定图" }));
+  const generate = await screen.findByRole("button", { name: "生成设定图 · 价格未知" });
+  expect(submit).not.toHaveBeenCalled();
+  await userEvent.click(generate);
+  expect(submit).toHaveBeenCalledWith("demo", { action: "asset", scope: "single", unit_ids: ["character/苏白"], force: false });
+});
+
+it("桌面默认展示首张卡片，筛选期间保留编辑内容，可直接查看造型", async () => {
+  openStage({}, [], "");
+  const description = screen.getByRole("textbox", { name: "描述" });
+  fireEvent.change(description, { target: { value: "未保存的描述" } });
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "苏白" } });
+  expect(screen.getByRole("textbox", { name: "描述" })).toHaveValue("未保存的描述");
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
+  fireEvent.change(description, { target: { value: "少女" } });
+  expect(screen.getByRole("button", { name: "林夕", pressed: true })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "便装" }));
+  expect(screen.getByRole("button", { name: "便装", pressed: true })).toBeVisible();
+});
+
+it("切换分集重新估价时保留补图按钮，拿到新报价后才允许操作", async () => {
+  const next = createDeferred<Awaited<ReturnType<typeof API.estimateGeneration>>>();
+  const estimate = { targets: [{ unit_id: "character/苏白" }], skipped: [], estimated_cost: null, unpriced_count: 1 };
+  openStage({ episodes: [{ episode: 4, title: "开场", script_file: "episode_4.json" }] }, [], "");
+  await screen.findByText("本集已就绪");
+  vi.mocked(API.estimateGeneration).mockResolvedValue(estimate);
+  const scope = screen.getByRole("combobox", { name: "分集" });
+  await userEvent.click(scope);
+  await userEvent.click(await screen.findByRole("option", { name: "全部分集" }));
+  const fill = await screen.findByRole("button", { name: /补全项目设定图/ });
+  vi.mocked(API.estimateGeneration).mockReturnValueOnce(next.promise);
+  await userEvent.click(scope);
+  await userEvent.click(await screen.findByRole("option", { name: /开场/ }));
+  expect(fill).toBeVisible();
+  expect(fill).toBeDisabled();
+  await act(async () => next.resolve(estimate));
+  expect(fill).toHaveAccessibleName(/补本集设定图/);
+  expect(fill).toBeEnabled();
+});
+
+it("从已就绪的分集切换到全部分集时，按项目统计、估价和提交缺图", async () => {
+  openStage({ episodes: [{ episode: 4, title: "开场", script_file: "episode_4.json" }] }, [
+    { asset_type: "character", name: "苏白", unit_id: "character/苏白", status: "missing",
+      description_missing: false, image_to_image: false, derivative: null, appearances: [] },
+  ]);
+  expect(await screen.findByText("本集已就绪")).toBeVisible();
+  vi.mocked(API.estimateGeneration).mockResolvedValue({
+    targets: [{ unit_id: "character/苏白" }], skipped: [], estimated_cost: null, unpriced_count: 1,
+  });
+  const submit = vi.spyOn(API, "submitGeneration").mockRejectedValue(new Error("offline"));
+  await userEvent.click(screen.getByRole("combobox", { name: "分集" }));
+  await userEvent.click(await screen.findByRole("option", { name: "全部分集" }));
+  expect(API.estimateGeneration).toHaveBeenCalledWith("demo", { action: "asset", scope: "batch" }, expect.anything());
+  expect(await screen.findByText("全项目缺 1 张设定图")).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: /补全项目设定图/ }));
+  await userEvent.click(await screen.findByRole("button", { name: /生成 1 张/ }));
+  expect(submit).toHaveBeenCalledWith("demo", { action: "asset", scope: "batch", unit_ids: ["character/苏白"] });
+});

@@ -1,9 +1,10 @@
+import { useEffect } from "react";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { API } from "@/api";
-import { AgentCopilot } from "@/components/copilot/AgentCopilot";
-import { useAppStore } from "@/stores/app-store";
+import { AgentDock } from "@/components/studio/agent/AgentDock";
+import { useAssistantSession } from "./useAssistantSession";
 import { useAssistantStore } from "@/stores/assistant-store";
 import { useProjectsStore } from "@/stores/projects-store";
 import type { SessionMeta } from "@/types";
@@ -38,16 +39,26 @@ beforeEach(() => {
   FakeSseStream.reset();
   localStorage.clear();
   vi.restoreAllMocks();
+  vi.spyOn(API, "getAgentModelOptions").mockResolvedValue({ direct_connections: [], provider_groups: [] });
   vi.spyOn(API, "openAssistantEntriesStream").mockImplementation((options) => new FakeSseStream(options.onEvent));
   vi.spyOn(API, "listAssistantSkills").mockResolvedValue({ skills: [] });
-  vi.spyOn(API, "getAgentModelOptions").mockResolvedValue({ direct_connections: [], provider_groups: [] });
 });
+
+function Conversation() {
+  const project = useProjectsStore((s) => s.currentProjectName);
+  const api = useAssistantSession(project);
+  const { switchSession } = api;
+  useEffect(() => {
+    if (project === "demo") void switchSession("session-1");
+  }, [project, switchSession]);
+  return <AgentDock agent={api} draftKey="demo:session-1" currentRef={null} onNewSession={api.createNewSession} />;
+}
 
 describe("approval cards", () => {
   async function openApprovals() {
     mockIdleSession();
     useProjectsStore.getState().setCurrentProject("demo", null);
-    render(<AgentCopilot />);
+    render(<Conversation />);
     await waitFor(() => expect(FakeSseStream.instances).toHaveLength(1));
     const stream = FakeSseStream.instances[0];
     return {
@@ -72,10 +83,10 @@ describe("approval cards", () => {
     expect(card).toHaveTextContent("Read A");
     expect(card).not.toHaveTextContent("Read B");
 
-    await user.click(screen.getByRole("button", { name: "仅本次允许" }));
+    await user.click(screen.getByRole("button", { name: "允许" }));
     expect(respond).toHaveBeenCalledWith("demo", "session-1", "a", "allow_once", undefined);
     expect(screen.getByTestId("agent-approval-card")).toHaveTextContent("Read B");
-    expect(screen.getByRole("button", { name: "仅本次允许" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "允许" })).toBeEnabled();
 
     act(() => stream.resolve("a"));
     expect(screen.getByTestId("agent-approval-card")).toHaveTextContent("Read B");
@@ -83,16 +94,31 @@ describe("approval cards", () => {
     expect(screen.queryByTestId("agent-approval-card")).not.toBeInTheDocument();
   });
 
-  it("tells the user an always-allow rule was saved after the Agent cancelled the call", async () => {
+  it("keeps Stop and the original draft while sending feedback only to the displayed approval", async () => {
     const user = userEvent.setup();
-    vi.spyOn(API, "respondAssistantApproval").mockResolvedValue({ success: true, status: "rule_saved" });
+    const respond = vi.spyOn(API, "respondAssistantApproval").mockRejectedValueOnce(new Error("offline")).mockResolvedValue({ success: true });
     const stream = await openApprovals();
-    act(() => stream.approval("a", "Read A"));
-
-    await user.click(screen.getByRole("button", { name: "始终允许" }));
-
-    expect(screen.queryByTestId("agent-approval-card")).not.toBeInTheDocument();
-    expect(useAppStore.getState().toast?.text).toContain("已保存永久允许规则");
+    const input = screen.getByRole("combobox", { name: "Agent 输入" });
+    await user.type(input, "待发消息");
+    act(() => {
+      stream.approval("a", "Read A");
+      stream.approval("b", "Read B");
+    });
+    expect(input).toBeVisible();
+    expect(input).toHaveValue("");
+    await user.type(input, "请改用只读工具");
+    expect(screen.getByRole("button", { name: "停止回复" })).toBeEnabled();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    expect(input).toHaveValue("请改用只读工具");
+    await user.click(screen.getByRole("button", { name: "拒绝并说明" }));
+    expect(respond).toHaveBeenLastCalledWith("demo", "session-1", "a", "deny_with_feedback", "请改用只读工具");
+    expect(input).toHaveValue("");
+    const stop = vi.spyOn(API, "interruptAssistantSession").mockResolvedValue({ success: true });
+    await user.click(screen.getByRole("button", { name: "停止回复" }));
+    expect(stop).toHaveBeenCalledWith("demo", "session-1");
+    act(() => stream.resolve("b"));
+    expect(input).toHaveValue("待发消息");
   });
 
   it("updates replayed approvals in place and removes a resolved approval behind the head", async () => {
@@ -139,7 +165,7 @@ describe("approval cards", () => {
     const stream = await openApprovals();
     const options = vi.mocked(API.openAssistantEntriesStream).mock.calls[0][0];
     act(() => stream.approval("a", "Resolved tool"));
-    await userEvent.click(screen.getByRole("button", { name: "仅本次允许" }));
+    await userEvent.click(screen.getByRole("button", { name: "允许" }));
     act(() => {
       options.onOpen?.();
       if (bufferedFirst) stream.approval("a", "Resolved tool");
@@ -174,7 +200,7 @@ describe("approval cards", () => {
       .mockReturnValueOnce(second.promise);
     const stream = await openApprovals();
     act(() => stream.approval("a", "Read A"));
-    const allowOnce = () => screen.getByRole("button", { name: "仅本次允许" });
+    const allowOnce = () => screen.getByRole("button", { name: "允许" });
     await user.click(allowOnce());
     act(() => {
       stream.approval("b", "Read B");

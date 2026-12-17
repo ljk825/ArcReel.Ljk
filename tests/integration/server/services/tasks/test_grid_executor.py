@@ -21,6 +21,8 @@ from lib.artifacts.visual_artifact_provenance import GridStoryboardVisual, build
 from lib.backends.image_errors import ImageCapabilityError
 from lib.config.resolver import ProviderModel
 from lib.generation.generation_queue import DispatchProviderChanged
+from lib.generation.generation_result import QueuedGenerationError, problem_from_task_failure
+from lib.generation.task_failure_encoding import encode_task_failure_message
 from lib.infra.api_errors import BadRequestError
 from lib.project.project_manager import ProjectManager
 from lib.project.project_schema import CURRENT_PROJECT_SCHEMA_VERSION
@@ -134,16 +136,8 @@ def grid_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Proje
                         "characters_in_segment": [],
                         "scenes": [],
                         "props": [],
-                        "image_prompt": {
-                            "scene": f"scene{i}",
-                            "composition": {"shot_type": "medium", "lighting": "natural", "ambiance": "calm"},
-                        },
-                        "video_prompt": {
-                            "action": f"action{i}",
-                            "camera_motion": "static",
-                            "ambiance_audio": "quiet",
-                            "dialogue": [],
-                        },
+                        "image_prompt": f"scene{i}",
+                        "video_prompt": f"action{i}",
                         "generated_assets": {"storyboard_image": None, "video_clip": None, "status": "pending"},
                     }
                     for i in range(1, 7)
@@ -184,7 +178,7 @@ def _seed_heroes(project_path: Path, grid: GridGeneration, count: int) -> None:
         Image.new("RGB", (4, 4)).save(project_path / "characters" / f"{name}.png")
         seg = script["segments"][idx % len(grid.scene_ids)]
         seg["characters_in_segment"].append(name)
-        seg["image_prompt"]["scene"] = f"@[{name}]站在门口"
+        seg["image_prompt"] = f"@[{name}]站在门口"
     (project_path / "project.json").write_text(json.dumps(project, ensure_ascii=False), encoding="utf-8")
     (project_path / "scripts" / "episode_1.json").write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
     for idx in range(count):
@@ -203,7 +197,7 @@ async def test_execute_grid_task_commits_version_and_does_not_touch_storyboards(
 
     def _mutate_script_while_provider_pending() -> None:
         edited = json.loads(script_path.read_text(encoding="utf-8"))
-        edited["segments"][0]["image_prompt"]["scene"] = "edited while provider pending"
+        edited["segments"][0]["image_prompt"] = "edited while provider pending"
         script_path.write_text(json.dumps(edited, ensure_ascii=False), encoding="utf-8")
 
     gen = _StubImageGenerator(project_path, on_before_commit=_mutate_script_while_provider_pending)
@@ -357,6 +351,26 @@ async def test_provider_changed_since_claim_restores_grid_and_skips_generation(
     assert stored is not None
     assert stored.status == initial_status
     assert stored.error_message == initial_error
+
+
+async def test_grid_model_mismatch_after_submission_preserves_problem(grid_project, monkeypatch):
+    pm, project_path, grid = grid_project
+    script = pm.load_script("test-project", grid.script_file)
+    script["segments"][1]["image_model"] = "openai/gpt-image-2"
+    pm.save_script("test-project", script, grid.script_file)
+    gen = _StubImageGenerator(project_path)
+    use_generation_context(monkeypatch, _ctx_resolver(gen))
+
+    with pytest.raises(QueuedGenerationError) as exc:
+        await execute_grid_task("test-project", grid.id, {"script_file": grid.script_file}, user_id="u1")
+
+    assert gen.calls == []
+    stored = GridManager(project_path).get(grid.id)
+    assert stored is not None
+    assert stored.status == "failed"
+    problem = problem_from_task_failure(stored.error_message)
+    assert problem == problem_from_task_failure(encode_task_failure_message(exc.value))
+    assert (problem.code, problem.action) == ("grid_image_model_mismatch", "fix_input")
 
 
 async def test_reference_limit_and_gaps_and_claim_race_abort_before_generation(grid_project, monkeypatch):

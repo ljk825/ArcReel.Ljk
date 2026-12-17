@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { useAuthStore } from "./auth-store";
 import { API } from "@/api";
 import type { EndpointConstraints, EndpointDescriptor, ImageCap, MediaType } from "@/types";
 import { reportNonAbortError } from "@/utils/async";
@@ -22,6 +23,7 @@ interface EndpointCatalogState {
   initialized: boolean;
   fetch: () => Promise<void>;
   refresh: () => Promise<void>;
+  refreshAfterWrite: (key: string) => Promise<boolean>;
 }
 
 function deriveMaps(endpoints: EndpointDescriptor[]): {
@@ -64,49 +66,65 @@ function deriveMaps(endpoints: EndpointDescriptor[]): {
   };
 }
 
-export const useEndpointCatalogStore = create<EndpointCatalogState>((set, get) => ({
-  endpoints: [],
-  endpointToMediaType: {},
-  endpointPaths: {},
-  endpointToImageCapabilities: {},
-  endpointToEndImageCapable: {},
-  endpointToImageUrlSupported: {},
-  endpointConstraints: {},
-  loading: false,
-  initialized: false,
+export const useEndpointCatalogStore = create<EndpointCatalogState>((set, get, store) => {
+  let inFlight: Promise<EndpointDescriptor[] | undefined> | null = null;
 
-  fetch: async () => {
-    if (get().initialized || get().loading) return;
-    await get().refresh();
-  },
+  useAuthStore.subscribe((state, previous) => {
+    if (state.sessionVersion === previous.sessionVersion) return;
+    inFlight = null;
+    set(store.getInitialState(), true);
+  });
 
-  refresh: async () => {
-    if (get().loading) return;
+  async function readCatalog() {
+    const { sessionVersion } = useAuthStore.getState();
     set({ loading: true });
     try {
-      const res = await API.listEndpointCatalog();
-      const {
-        endpointToMediaType,
-        endpointPaths,
-        endpointToImageCapabilities,
-        endpointToEndImageCapable,
-        endpointToImageUrlSupported,
-        endpointConstraints,
-      } = deriveMaps(res.endpoints);
-      set({
-        endpoints: res.endpoints,
-        endpointToMediaType,
-        endpointPaths,
-        endpointToImageCapabilities,
-        endpointToEndImageCapable,
-        endpointToImageUrlSupported,
-        endpointConstraints,
-        loading: false,
-        initialized: true,
-      });
+      const { endpoints } = await API.listEndpointCatalog();
+      if (sessionVersion !== useAuthStore.getState().sessionVersion) return;
+      set({ endpoints, ...deriveMaps(endpoints), initialized: true });
+      return endpoints;
     } catch (err) {
       reportNonAbortError("endpoint-catalog:load", err);
-      set({ loading: false });
+    } finally {
+      if (sessionVersion === useAuthStore.getState().sessionVersion) {
+        inFlight = null;
+        set({ loading: false });
+      }
     }
-  },
-}));
+  }
+
+  const refresh = () => (inFlight ??= readCatalog());
+
+  return {
+    endpoints: [],
+    endpointToMediaType: {},
+    endpointPaths: {},
+    endpointToImageCapabilities: {},
+    endpointToEndImageCapable: {},
+    endpointToImageUrlSupported: {},
+    endpointConstraints: {},
+    loading: false,
+    initialized: false,
+
+    fetch: async () => {
+      if (!get().initialized) await refresh();
+    },
+
+    refresh: async () => {
+      await refresh();
+    },
+
+    refreshAfterWrite: async (key) => {
+      // 写入前开始的读取可能看不到新端点。同一轮等待期间的写入可共用下一次读取。
+      const { sessionVersion } = useAuthStore.getState();
+      if (inFlight) await inFlight;
+      if (sessionVersion !== useAuthStore.getState().sessionVersion) return false;
+      const endpoints = await refresh();
+      if (sessionVersion !== useAuthStore.getState().sessionVersion) return false;
+      if (endpoints?.some((item) => item.key === key)) return true;
+      // 保留已有选项，重开模型选择时允许 fetch 再试。
+      set({ initialized: false });
+      return false;
+    },
+  };
+});

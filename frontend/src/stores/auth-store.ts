@@ -1,7 +1,8 @@
 import { create } from "zustand";
-import { getToken, setToken as saveToken, clearToken } from "@/utils/auth";
+import { getToken, setToken as saveToken, clearToken, parseAuthStatus, tokenSubject } from "@/utils/auth";
 
 interface AuthState {
+  sessionVersion: number;
   token: string | null;
   username: string | null;
   isAuthenticated: boolean;
@@ -13,6 +14,7 @@ interface AuthState {
 }
 
 export const useAuthStore = create<AuthState>((set) => ({
+  sessionVersion: 0,
   token: null,
   username: null,
   isAuthenticated: false,
@@ -21,7 +23,7 @@ export const useAuthStore = create<AuthState>((set) => ({
   initialize: () => {
     const token = getToken();
     if (token) {
-      set({ token, isAuthenticated: true, isLoading: false });
+      set({ token, username: tokenSubject(token), isAuthenticated: true, isLoading: false });
       return;
     }
     const controller = new AbortController();
@@ -29,15 +31,7 @@ export const useAuthStore = create<AuthState>((set) => ({
     fetch("/api/v1/auth/status", { signal: controller.signal })
       .then(async (res) => {
         if (!res.ok) throw new Error(`status ${res.status}`);
-        const payload: unknown = await res.json();
-        if (
-          typeof payload !== "object" ||
-          payload === null ||
-          typeof (payload as { enabled?: unknown }).enabled !== "boolean"
-        ) {
-          throw new Error("invalid /auth/status payload");
-        }
-        const { enabled } = payload as { enabled: boolean };
+        const { enabled } = parseAuthStatus(await res.json());
         if (!enabled) {
           set({ isAuthenticated: true });
         }
@@ -53,12 +47,12 @@ export const useAuthStore = create<AuthState>((set) => ({
 
   login: (token, username) => {
     saveToken(token);
-    set({ token, username, isAuthenticated: true, isLoading: false });
+    set((s) => ({ sessionVersion: s.sessionVersion + 1, token, username, isAuthenticated: true, isLoading: false }));
   },
 
   logout: () => {
     clearToken();
-    set({ token: null, username: null, isAuthenticated: false });
+    set((s) => ({ sessionVersion: s.sessionVersion + 1, token: null, username: null, isAuthenticated: false }));
   },
 
   setLoading: (isLoading) => set({ isLoading }),

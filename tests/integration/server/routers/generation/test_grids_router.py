@@ -44,16 +44,8 @@ def _narration_script(count: int = 4) -> dict:
                 "characters_in_segment": [],
                 "scenes": [],
                 "props": [],
-                "image_prompt": {
-                    "scene": f"scene{i}",
-                    "composition": {"shot_type": "medium", "lighting": "natural", "ambiance": "calm"},
-                },
-                "video_prompt": {
-                    "action": f"action{i}",
-                    "camera_motion": "static",
-                    "ambiance_audio": "quiet",
-                    "dialogue": [],
-                },
+                "image_prompt": f"scene{i}",
+                "video_prompt": f"action{i}",
                 "generated_assets": {"storyboard_image": None, "video_clip": None, "status": "pending"},
             }
             for i in range(1, count + 1)
@@ -81,7 +73,6 @@ def _setup_grid_env(
     project_name: str = "demo",
     content_mode: str = "narration",
     generation_mode: str = "storyboard",
-    grid_storyboard: bool = True,
     aspect_ratio: str = "9:16",
     style: str = "anime",
     style_description: str = "赛璐璐平涂，高对比描边",
@@ -97,7 +88,6 @@ def _setup_grid_env(
     extras: dict = {
         "style_description": style_description,
         "generation_mode": generation_mode,
-        "grid_storyboard": grid_storyboard,
     }
     pm.create_project_metadata(project_name, "Demo", style, content_mode, aspect_ratio=aspect_ratio, extras=extras)
     script_payload = _narration_script() if script is None else script
@@ -190,15 +180,14 @@ def _create_grid(
 
 
 @pytest.mark.parametrize(
-    ("content_mode", "generation_mode", "grid_storyboard", "expect_detail"),
+    ("content_mode", "generation_mode", "expect_detail"),
     [
-        ("narration", "storyboard", False, "grid_storyboard_not_enabled"),
-        ("narration", "reference_video", True, "grid_storyboard_not_enabled"),
-        ("ad", "storyboard", False, None),
+        ("narration", "reference_video", "video_route_is_reference_video"),
+        ("ad", "storyboard", None),
     ],
 )
-def test_grid_routes_rejected_when_grid_disabled_or_ad_project(
-    monkeypatch, tmp_path, bound_db_factory, content_mode, generation_mode, grid_storyboard, expect_detail
+def test_grid_routes_rejected_for_reference_video_or_ad_project(
+    monkeypatch, tmp_path, bound_db_factory, content_mode, generation_mode, expect_detail
 ):
     _, project_path, queue, client = _setup_grid_env(
         monkeypatch,
@@ -206,7 +195,6 @@ def test_grid_routes_rejected_when_grid_disabled_or_ad_project(
         bound_db_factory,
         content_mode=content_mode,
         generation_mode=generation_mode,
-        grid_storyboard=grid_storyboard,
     )
     grid = _create_grid(project_path)
     with client:
@@ -446,10 +434,11 @@ def test_generate_grid_resubmitted_while_in_flight_reuses_pending_grid_and_dedup
 ):
     _, project_path, queue, client = _setup_grid_env(monkeypatch, tmp_path, bound_db_factory)
     with client:
-        first = client.post("/api/v1/projects/demo/generate/grid/1", json={"script_file": "episode_1.json"})
+        payload = {"script_file": "episode_1.json", "scene_ids": ["E1S01", "E1S03"]}
+        first = client.post("/api/v1/projects/demo/generate/grid/1", json=payload)
         second = client.post(
             "/api/v1/projects/demo/generate/grid/1",
-            json={"script_file": "episode_1.json", "scene_ids": ["E1S01", "E1S02", "E1S03", "E1S04"]},
+            json=payload,
         )
 
     assert first.status_code == second.status_code == 200, second.text
@@ -458,7 +447,9 @@ def test_generate_grid_resubmitted_while_in_flight_reuses_pending_grid_and_dedup
     assert second.json()["grid_ids"] == first.json()["grid_ids"]
     assert second.json()["task_ids"] == first.json()["task_ids"]
     assert len(_list_tasks(queue)) == 1
-    assert [g.id for g in GridManager(project_path).list_all()] == first.json()["grid_ids"]
+    [grid] = GridManager(project_path).list_all()
+    assert [grid.id] == first.json()["grid_ids"]
+    assert grid.scene_ids == ["E1S01", "E1S03"]
 
 
 def test_generate_grid_refuses_a_batch_overlapping_another_in_flight_grid(monkeypatch, tmp_path, bound_db_factory):
@@ -475,10 +466,12 @@ def test_generate_grid_refuses_a_batch_overlapping_another_in_flight_grid(monkey
     assert _list_tasks(queue) == before_tasks
 
 
-def _setup_grid_with_character(monkeypatch, tmp_path, bound_db_factory, **extra_patches):
+def _setup_grid_with_character(monkeypatch, tmp_path, bound_db_factory, *, image_model=None, **extra_patches):
     script = _narration_script()
     for item in script["segments"]:
         item["characters_in_segment"] = ["小林"]
+        if image_model:
+            item["image_model"] = image_model
     pm, project_path, queue, client = _setup_grid_env(
         monkeypatch,
         tmp_path,
@@ -544,26 +537,35 @@ def test_list_and_get_grid_success_and_sanitize_traceback(monkeypatch, tmp_path,
 
 
 @pytest.mark.parametrize(
-    ("episodes", "script_mutator", "expected_status", "expected_detail"),
+    ("episodes", "script_mutator", "expected_status", "expected_error"),
     [
-        ([], None, 400, i18n_message("invalid_script_file", name="「未命名集」的剧本")),
+        ([], None, 400, {"detail": i18n_message("invalid_script_file", name="「未命名集」的剧本")}),
         (
             None,
             lambda s: s["segments"][0].__setitem__("image_prompt", None),
             409,
-            i18n_message("script_prompt_pending", segment_id="第 1 集 · S01"),
+            {"detail": i18n_message("script_prompt_pending", segment_id="第 1 集 · S01")},
         ),
         (
             None,
             lambda s: s["segments"][0].__setitem__("props", ["未登记的道具"]),
             400,
-            i18n_message("reference_asset_unregistered", missing_text="未登记的道具"),
+            {"detail": i18n_message("reference_asset_unregistered", missing_text="未登记的道具")},
+        ),
+        (
+            None,
+            lambda s: s["segments"][1].__setitem__("image_model", "openai/gpt-image-2"),
+            400,
+            {
+                "detail": i18n_message("grid_image_model_mismatch"),
+                "diagnostic": {"code": "grid_image_model_mismatch", "params": {}},
+            },
         ),
     ],
-    ids=["unbound-script", "pending-prompt", "unregistered-prop"],
+    ids=["unbound-script", "pending-prompt", "unregistered-prop", "mixed-models"],
 )
 def test_regenerate_grid_rejections_leave_record_and_queue_unchanged(
-    monkeypatch, tmp_path, bound_db_factory, episodes, script_mutator, expected_status, expected_detail
+    monkeypatch, tmp_path, bound_db_factory, episodes, script_mutator, expected_status, expected_error
 ):
     script = _narration_script()
     if script_mutator is not None:
@@ -584,9 +586,37 @@ def test_regenerate_grid_rejections_leave_record_and_queue_unchanged(
         resp = client.post(f"/api/v1/projects/demo/grids/{grid.id}/regenerate")
 
     assert resp.status_code == expected_status, resp.text
-    assert resp.json()["detail"] == expected_detail
+    assert resp.json() == expected_error
     assert _list_tasks(queue) == []
     assert GridManager(project_path).get(grid.id) == grid
+
+
+@pytest.mark.parametrize("limit", [0, 1])
+def test_regenerate_grid_checks_selected_model_references_before_reset(monkeypatch, tmp_path, bound_db_factory, limit):
+    from server.services.admission import image_references
+
+    async def image_limit(_name, project, _path):
+        return (limit, "selected") if project.get("image_provider_i2i") == "openai/gpt-image-2" else (5, "default")
+
+    async def uses_external_url(project):
+        return project.get("image_provider_i2i") == "openai/gpt-image-2"
+
+    monkeypatch.setattr(image_references, "i2i_uses_external_image_url", uses_external_url)
+    _, path, queue, client = _setup_grid_with_character(
+        monkeypatch, tmp_path, bound_db_factory, image_model="openai/gpt-image-2", reference_image_limit=image_limit
+    )
+    grid = _create_grid(path)
+    with client:
+        resp = client.post(f"/api/v1/projects/demo/grids/{grid.id}/regenerate")
+
+    if limit == 0:
+        assert resp.status_code == 400
+        assert "selected" in resp.json()["detail"]
+    else:
+        assert resp.status_code == 422
+        assert resp.json()["detail"] == i18n_message("external_image_supply_unavailable")
+    assert _list_tasks(queue) == []
+    assert GridManager(path).get(grid.id) == grid
 
 
 def test_regenerate_grid_success_and_orphan_replacement(monkeypatch, tmp_path, bound_db_factory):
@@ -812,3 +842,97 @@ async def test_upload_grid_image_cancelled_while_staging_leaves_no_staged_file(m
     assert await asyncio.to_thread(staged.wait, 5)
 
     assert set(grids_dir.iterdir()) == before
+
+
+def test_split_requires_the_reviewed_composite_when_a_digest_is_supplied(monkeypatch, tmp_path, bound_db_factory):
+    _, project, _, client = _setup_grid_env(monkeypatch, tmp_path, bound_db_factory)
+    grid = _create_grid(project)
+    url = f"/api/v1/projects/demo/grids/{grid.id}"
+    existing = project / "storyboards" / "scene_E1S01.png"
+    original = _png_bytes()
+    existing.write_bytes(original)
+    versions = VersionManager(project)
+
+    with client:
+        reviewed = client.get(f"{url}/preview")
+        assert reviewed.status_code == 200
+        upload = client.post(f"{url}/upload", files={"file": ("new.png", _png_bytes(color=(40, 50, 60)), "image/png")})
+        assert upload.status_code == 200
+        stale = client.post(f"{url}/split", json={"expected_sha256": reviewed.headers["X-ArcReel-SHA256"]})
+        assert stale.status_code == 409
+        assert stale.json()["detail"] == i18n_message("grid_image_changed")
+        assert existing.read_bytes() == original
+        assert not versions.get_versions("storyboards", "E1S01")["versions"]
+        assert client.get(url).json()["split_at"] is None
+
+        latest = client.get(f"{url}/preview")
+        assert latest.content != reviewed.content
+        result = client.post(f"{url}/split", json={"expected_sha256": latest.headers["X-ArcReel-SHA256"]})
+        assert result.status_code == 200, result.text
+        assert result.json()["updated_scene_ids"] == grid.scene_ids
+        with Image.open(existing) as image:
+            assert image.getpixel((0, 0)) == (40, 50, 60)
+
+
+def test_reviewed_split_only_consumes_the_current_unsplit_grid_once(monkeypatch, tmp_path, bound_db_factory):
+    _, project, _, client = _setup_grid_env(monkeypatch, tmp_path, bound_db_factory)
+    grid = _create_grid(project)
+    url = f"/api/v1/projects/demo/grids/{grid.id}"
+    image = {"file": ("grid.png", _png_bytes(), "image/png")}
+    versions = VersionManager(project)
+    with client:
+        assert client.post(f"{url}/upload", files=image).is_success
+        reviewed = {"expected_sha256": client.get(f"{url}/preview").headers["X-ArcReel-SHA256"]}
+        assert client.post(f"{url}/split", json=reviewed).is_success
+        before = versions.get_versions("storyboards", "E1S01")
+        assert client.post(f"{url}/split", json=reviewed).status_code == 409
+        assert versions.get_versions("storyboards", "E1S01") == before
+
+        # 同号、同字节重新上传也属于新的待切分版本。无条件切分仍允许主动重切。
+        assert client.post(f"{url}/upload", files=image).is_success
+        assert client.post(f"{url}/split", json=reviewed).is_success
+        assert client.post(f"{url}/split").is_success
+
+
+def test_reviewed_split_leaves_grid_unsplit_if_all_members_were_deleted(monkeypatch, tmp_path, bound_db_factory):
+    pm, project, _, client = _setup_grid_env(monkeypatch, tmp_path, bound_db_factory)
+    grid = _create_grid(project, scene_ids=["E1S01", "E1S02"])
+    assert register_current_resource_artifact(project, resource_type="grids", resource_id=grid.id)
+    url = f"/api/v1/projects/demo/grids/{grid.id}"
+    with client:
+        reviewed = client.get(f"{url}/preview")
+        with pm.locked_script("demo", grid.script_file) as script:
+            script["segments"] = script["segments"][2:]
+        result = client.post(f"{url}/split", json={"expected_sha256": reviewed.headers["X-ArcReel-SHA256"]})
+        assert result.status_code == 409, result.text
+        assert client.get(url).json()["split_at"] is None
+
+
+def test_removed_member_invalidates_review_but_preserves_grid_history(monkeypatch, tmp_path, bound_db_factory):
+    from lib.script.script_batch_edit import ScriptBatchEditCommand, ScriptBatchEditor
+    from lib.script.script_history import script_revision
+
+    script = _narration_script(2)
+    script["title"] = "第一集"
+    for row in script["segments"]:
+        del row["episode"]
+    pm, project, _, client = _setup_grid_env(monkeypatch, tmp_path, bound_db_factory, script=script)
+    grid = _create_grid(project, scene_ids=["E1S01", "E1S02"])
+    assert register_current_resource_artifact(project, resource_type="grids", resource_id=grid.id)
+    url = "/api/v1/projects/demo/grids"
+    with client:
+        assert [item["id"] for item in client.get(f"{url}?review_episode=1").json()] == [grid.id]
+        preview = client.get(f"{url}/{grid.id}/preview")
+        command = ScriptBatchEditCommand.model_validate(
+            {
+                "episode": 1,
+                "expected_revision": script_revision(pm.load_script("demo", grid.script_file)),
+                "operations": [{"op": "remove", "id": "E1S02"}],
+            }
+        )
+        assert ScriptBatchEditor(pm).execute("demo", command).success
+        assert client.get(f"{url}?review_episode=1").json() == []
+        assert client.get(url).json()[0]["id"] == grid.id
+        review = {"expected_sha256": preview.headers["X-ArcReel-SHA256"]}
+        assert client.post(f"{url}/{grid.id}/split", json=review).status_code == 409
+        assert not VersionManager(project).get_versions("storyboards", "E1S01")["versions"]

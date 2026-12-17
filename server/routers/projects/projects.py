@@ -28,6 +28,7 @@ from lib.project import deleted_projects
 from lib.project.asset_fingerprints import compute_asset_fingerprints
 from lib.project.project_change_hints import project_change_source
 from lib.project.project_manager import get_project_manager
+from lib.project.project_summary import ProjectSummaryService
 from lib.prompts.style_templates import is_known_template, resolve_template_prompt
 from lib.script.script_references import annotate_derivative_references
 from lib.speech.narration_config import (
@@ -37,9 +38,6 @@ from lib.speech.narration_config import (
     NarrationConfigError,
 )
 from lib.speech.speech_rate import SPEECH_RATE_FIELD
-from lib.workflow.workflow_state import (
-    WorkflowStateService,
-)
 from server.http.auth import CurrentUser, reject_embedded_agent
 from server.http.dependencies import ProjectReads, require_project_migration_ok
 from server.http.i18n import Translator
@@ -58,7 +56,6 @@ from server.routers.projects.schemas import (
     MoveScriptItemRequest,
     RegisteredCount,
     UpdateEpisodeRequest,
-    UpdateEpisodeSourceRequest,
     UpdateOverviewRequest,
     UpdateProjectRequest,
     UpdateSceneRequest,
@@ -78,9 +75,9 @@ from server.routers.projects.script_routes import (
     script_revision,
 )
 from server.routers.projects.workspace_routes import (
-    WorkflowStateServiceDep,
+    ProjectSummaryServiceDep,
+    get_project_summary_service,
     get_video_capabilities,
-    get_workflow_state_service,
     merge_episode_summaries,
     project_status_payload,
 )
@@ -132,7 +129,7 @@ _NO_ACTIVITY = datetime.min.replace(tzinfo=UTC)
 
 
 @router.get("/projects")
-async def list_projects(summaries: WorkflowStateServiceDep, _t: Translator):
+async def list_projects(summaries: ProjectSummaryServiceDep, _t: Translator):
     """列出所有项目，最近有活动的在前。"""
 
     def _sync():
@@ -141,54 +138,55 @@ async def list_projects(summaries: WorkflowStateServiceDep, _t: Translator):
         last_activity: dict[str, datetime] = {}
         for name in manager.list_projects():
             try:
-                if manager.project_exists(name):
+                try:
                     project = manager.load_project(name)
-                    preloaded_scripts: dict[str, dict] = {}
-                    for ep in project.get("episodes") or []:
-                        script_file = ep.get("script_file")
-                        if not script_file:
-                            continue
-                        try:
-                            preloaded_scripts[script_file] = manager.load_script(name, script_file)
-                        except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError) as load_err:
-                            logger.debug(
-                                "list_projects 预加载剧本失败 project=%s script=%s err=%s",
-                                name,
-                                script_file,
-                                load_err,
-                            )
-
-                    thumbnail = resolve_project_cover(manager, name, project, preloaded_scripts=preloaded_scripts)
-
-                    status = project_status_payload(
-                        summaries.get_project_summary(
+                except FileNotFoundError:
+                    continue
+                preloaded_scripts: dict[str, dict] = {}
+                for ep in project.get("episodes") or []:
+                    script_file = ep.get("script_file")
+                    if not script_file:
+                        continue
+                    try:
+                        preloaded_scripts[script_file] = manager.load_script(name, script_file)
+                    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError) as load_err:
+                        logger.debug(
+                            "list_projects 预加载剧本失败 project=%s script=%s err=%s",
                             name,
-                            preloaded_scripts=preloaded_scripts,
-                            currency="registered",
-                        ),
-                        project,
-                        _t,
-                    )
+                            script_file,
+                            load_err,
+                        )
 
-                    activity = project_last_activity_at(
-                        manager.get_project_path(name), project, preloaded_scripts.values()
-                    )
-                    if activity is not None:
-                        last_activity[name] = activity
+                thumbnail = resolve_project_cover(manager, name, project, preloaded_scripts=preloaded_scripts)
 
-                    raw_title = project.get("title")
-                    projects.append(
-                        {
-                            "name": name,
-                            "title": raw_title if isinstance(raw_title, str) else "",
-                            "style": project.get("style", ""),
-                            "style_template_id": project.get("style_template_id"),
-                            "style_image": project.get("style_image"),
-                            "thumbnail": thumbnail,
-                            "status": status,
-                            "last_activity_at": activity.isoformat() if activity is not None else None,
-                        }
-                    )
+                summary = summaries.get_project_summary(
+                    name, project=project, preloaded_scripts=preloaded_scripts, currency="registered"
+                )
+                status = project_status_payload(summary, project, _t, pipeline=summaries.lobby_pipeline(name, summary))
+                aspect = project.get("aspect_ratio")
+                if isinstance(aspect, dict):
+                    aspect = aspect.get("video") or aspect.get("storyboard")
+
+                activity = project_last_activity_at(manager.get_project_path(name), project, preloaded_scripts.values())
+                if activity is not None:
+                    last_activity[name] = activity
+
+                raw_title = project.get("title")
+                projects.append(
+                    {
+                        "name": name,
+                        "title": raw_title if isinstance(raw_title, str) else "",
+                        "style": project.get("style", ""),
+                        "style_template_id": project.get("style_template_id"),
+                        "style_image": project.get("style_image"),
+                        "thumbnail": thumbnail,
+                        "aspect_ratio": aspect,
+                        "content_mode": project.get("content_mode"),
+                        "generation_mode": project.get("generation_mode"),
+                        "status": status,
+                        "last_activity_at": activity.isoformat() if activity is not None else None,
+                    }
+                )
             except Exception as e:
                 logger.warning("加载项目 '%s' 元数据失败: %s", name, e)
                 projects.append(
@@ -264,8 +262,6 @@ async def create_project(
                     raise HTTPException(status_code=400, detail=_t("ad_no_default_duration"))
                 if req.episode_target_duration is not None:
                     raise HTTPException(status_code=400, detail=_t("ad_no_episode_target_duration"))
-                if req.grid_storyboard:
-                    raise HTTPException(status_code=400, detail=_t("ad_grid_not_supported"))
             else:
                 if req.target_duration is not None:
                     raise HTTPException(status_code=400, detail=_t("ad_only_field", field="target_duration"))
@@ -293,7 +289,8 @@ async def create_project(
             if req.model_settings is not None:
                 extras["model_settings"] = req.model_settings
             extras["generation_mode"] = req.generation_mode
-            extras["grid_storyboard"] = req.grid_storyboard
+            if req.from_idea:
+                extras["from_idea"] = True
             if speech_rate is not None:
                 extras[SPEECH_RATE_FIELD] = speech_rate
             try:
@@ -331,7 +328,7 @@ async def create_project(
 async def get_project(
     name: str,
     _t: Translator,
-    summaries: WorkflowStateServiceDep,
+    summaries: ProjectSummaryServiceDep,
     current_user: CurrentUser,
     coalescer: ProjectReads,
 ):
@@ -378,7 +375,7 @@ async def get_project(
                 name,
                 current_user.id,
                 current_user.role,
-                id(summaries.pm if type(summaries) is WorkflowStateService else summaries),
+                id(summaries.pm if type(summaries) is ProjectSummaryService else summaries),
             ),
             lambda: run_sync_transaction(_sync),
         )
@@ -402,7 +399,6 @@ async def update_project(name: str, req: UpdateProjectRequest, _t: Translator):
             patch=patch,
             episodes_patch=episodes_patch,
             change_source="webui",
-            brief_null_as_empty=True,
         )
         return {"success": True, "project": result.project}
     except FileNotFoundError as exc:
@@ -485,7 +481,6 @@ __all__ = [
     "MoveScriptItemRequest",
     "RegisteredCount",
     "UpdateEpisodeRequest",
-    "UpdateEpisodeSourceRequest",
     "UpdateOverviewRequest",
     "UpdateProjectRequest",
     "UpdateSceneRequest",
@@ -496,10 +491,10 @@ __all__ = [
     "WorkspaceSummary",
     "export_project_archive",
     "get_archive_service",
+    "get_project_summary_service",
     "get_script_batch_editor",
     "get_script_batch_editor_factory",
     "get_video_capabilities",
-    "get_workflow_state_service",
     "preview_script_item_prompts",
     "purge_deleted_project",
     "router",

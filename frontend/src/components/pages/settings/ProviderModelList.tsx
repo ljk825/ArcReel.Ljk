@@ -13,11 +13,13 @@ import { useEndpointCatalogStore } from "@/stores/endpoint-catalog-store";
 import type {
   AddProviderModelRequest,
   CatalogEntryHit,
+  CustomEndpointInfo,
   FetchedProviderModel,
   NewCatalogEntry,
   ProviderModelItem,
 } from "@/types";
 import { errMsg, voidCall } from "@/utils/async";
+import { ComfyuiModelDialog, ComfyuiWorkflowImport } from "./ComfyuiWorkflowImport";
 import { AddModelDialog } from "./AddModelDialog";
 import { FetchModelsDialog, type FetchSelection } from "./FetchModelsDialog";
 import { ManualEntryDialog } from "./ManualEntryDialog";
@@ -37,8 +39,10 @@ interface Props {
   providerName: string;
   custom?: CustomProviderContext;
   initialModelId?: string;
+  connectionVersion?: number;
   onModelsChanged?: () => void;
   providerMultiplier?: number;
+  subscription?: boolean;
   mediaTypes?: readonly string[];
 }
 
@@ -56,8 +60,10 @@ export function ProviderModelList({
   providerName,
   custom,
   initialModelId,
+  connectionVersion = 0,
   onModelsChanged,
   providerMultiplier,
+  subscription,
   mediaTypes,
 }: Props) {
   const { t } = useTranslation(["dashboard", "common"]);
@@ -65,6 +71,8 @@ export function ProviderModelList({
   const endpoints = useEndpointCatalogStore((s) => s.endpoints);
   const [models, setModels] = useState<ProviderModelItem[] | null>(null);
   const [discoverable, setDiscoverable] = useState(false);
+  const comfyui = custom?.protocol === "comfyui";
+  const [workflow, setWorkflow] = useState<CustomEndpointInfo | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [fetchOpen, setFetchOpen] = useState(false);
   const [manual, setManual] = useState<{ query: string } | null>(null);
@@ -72,21 +80,24 @@ export function ProviderModelList({
   const [reloadKey, setReloadKey] = useState(0);
   const [filter, setFilter] = useState<Filter>("all");
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
-  const [trackedProviderId, setTrackedProviderId] = useState(providerId);
+  const [connection, setConnection] = useState({ providerId, connectionVersion });
   const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
   const [confirmState, setConfirmState] = useState<{
     targets: readonly ProviderModelItem[];
     isBatch: boolean;
     hasUnsavedChanges?: boolean;
   } | null>(null);
-  if (trackedProviderId !== providerId) {
-    setTrackedProviderId(providerId);
-    setModels(null);
-    setLoadError(null);
-    setSelectedIds(new Set());
+  if (connection.providerId !== providerId || connection.connectionVersion !== connectionVersion) {
+    setConnection({ providerId, connectionVersion });
+    if (connection.providerId !== providerId) {
+      setModels(null);
+      setLoadError(null);
+      setSelectedIds(new Set());
+    }
+    setFetchOpen(false);
     setConfirmState(null);
   }
-  const testRunner = useModelConnectionTests(providerId);
+  const testRunner = useModelConnectionTests(providerId, { connectionVersion });
   const headingId = useId();
   const sheetKeyRef = useRef(0);
   const [openModel, setOpenModel] = useState<OpenProviderModel | null>(() =>
@@ -117,7 +128,7 @@ export function ProviderModelList({
         }),
     );
     return () => controller.abort();
-  }, [providerId, reloadKey, providerMultiplier]);
+  }, [providerId, connectionVersion, reloadKey, providerMultiplier, subscription]);
 
   const hasEndpoints = models?.some((m) => m.endpoint) ?? false;
   useEffect(() => {
@@ -249,7 +260,6 @@ export function ProviderModelList({
       const errors: (string | null)[] = [];
       for (const selection of selections) {
         try {
-          // react-doctor-disable-next-line react-doctor/async-await-in-loop -- 逐个添加：服务端让某媒体类型的第一个新模型成为默认，并发添加会争抢默认并交错写同一供应商
           await API.addProviderModel(providerId, addRequestFor(selection, !!custom));
           errors.push(null);
         } catch (err) {
@@ -286,8 +296,19 @@ export function ProviderModelList({
 
   const sheet = (
     <>
+      {comfyui && addOpen && (
+        <ComfyuiModelDialog
+          providerId={providerId}
+          initial={workflow}
+          onAdded={handleAdded}
+          onClose={() => {
+            setAddOpen(false);
+            setWorkflow(null);
+          }}
+        />
+      )}
       <AddModelDialog
-        open={addOpen}
+        open={addOpen && !comfyui}
         onOpenChange={setAddOpen}
         providerId={providerId}
         providerName={providerName}
@@ -351,20 +372,26 @@ export function ProviderModelList({
   };
 
   const header = (
-    <div className="flex items-center justify-between gap-3">
+    <div className="flex flex-wrap items-center justify-between gap-3">
       <h3 id={headingId} className="text-base font-medium">
         {t("pm_heading")}
       </h3>
-      <div className="flex items-center gap-2">
-        {discoverable && (
+      <div className="flex flex-wrap items-center gap-2">
+        {comfyui && (
+          <ComfyuiWorkflowImport onImported={(record) => {
+            setWorkflow(record);
+            setAddOpen(true);
+          }} />
+        )}
+        {discoverable && !comfyui && (
           <Button size="sm" variant="outline" disabled={!models} onClick={() => setFetchOpen(true)}>
             <CloudDownload aria-hidden data-icon="inline-start" />
             {t("pm_fetch_models")}
           </Button>
         )}
-        <Button size="sm" variant="outline" disabled={!models} onClick={() => setAddOpen(true)}>
+        <Button size="sm" variant="outline" disabled={!models || (comfyui && !endpoints.some((e) => e.kind === "comfyui"))} onClick={() => setAddOpen(true)}>
           <Plus aria-hidden data-icon="inline-start" />
-          {t("pm_add_model")}
+          {t(comfyui ? "provider_choose_workflow" : "pm_add_model")}
         </Button>
       </div>
     </div>
@@ -437,6 +464,7 @@ export function ProviderModelList({
   return withSheet(
     <section aria-labelledby={headingId} className="flex flex-col gap-3">
       {header}
+      <p className="text-xs text-muted-foreground">{t(subscription ? "provider_included" : "provider_estimate")}</p>
       {models.length === 0 && runningControls}
       {models.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -525,7 +553,7 @@ export function ProviderModelList({
             <ul aria-labelledby={groupHeadingId} className="flex flex-col divide-y divide-border/60 rounded-lg border border-border">
               {group.map((model) => {
                 const name = model.display_name ?? model.model_id;
-                const price = model.price ? priceSummaryText(t, model.price) : "";
+                const price = !subscription && model.price ? priceSummaryText(t, model.price) : "";
                 const versionUnmet = !model.min_app_version_satisfied;
                 const details = (
                   <span className="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -549,9 +577,13 @@ export function ProviderModelList({
                       <ProviderModelFlags flags={model.flags} shutdownDate={model.lifecycle.shutdown_date} />
                     </span>
                     <span className="flex min-w-0 flex-wrap items-center gap-x-3 text-xs text-muted-foreground">
-                      <TruncatedText text={model.model_id} focusable={versionUnmet} className="font-mono" />
+                      {name !== model.model_id && (
+                        <TruncatedText text={model.model_id} focusable={versionUnmet} className="font-mono" />
+                      )}
                       {price && <span>{price}</span>}
-                      {model.endpoint && <span>{endpointLabel(model.endpoint)}</span>}
+                      {model.endpoint && endpointLabel(model.endpoint) !== name && (
+                        <span className="wrap-anywhere">{endpointLabel(model.endpoint)}</span>
+                      )}
                     </span>
                   </span>
                 );

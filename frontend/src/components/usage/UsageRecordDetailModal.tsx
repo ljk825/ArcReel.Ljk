@@ -18,7 +18,7 @@ import { Button } from "@/components/ui/button";
 import { InfoTip, InfoTipContent, InfoTipTrigger } from "@/components/ui/info-tip";
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import type { UsageRecordDetail } from "@/types";
-import { formatCurrencyAmount } from "@/utils/providers/cost-format";
+import { formatUsageAmount } from "./usage-cost";
 import { formatShortDateTime } from "@/utils/date-format";
 import { isPositionedItemId } from "@/utils/episode-item";
 import { itemIdWithinEpisode, itemIdsInEpisodeText } from "@/utils/episode-display";
@@ -481,22 +481,7 @@ export function UsageRecordDetailModal({
                   {detail.billing_mode === "subscription" ? (
                     <>
                       <p className="text-xl text-foreground">{t("dashboard:usage_cost_subscription_included")}</p>
-                      {detail.api_equivalent_cost != null && (
-                        <Field
-                          label={t("dashboard:usage_subscription_api_equivalent")}
-                          value={
-                            <>
-                              {formatCurrencyAmount(detail.currency, detail.api_equivalent_cost, {
-                                maximumFractionDigits: 4,
-                              })}
-                              <span className="ml-1 text-muted-foreground">{detail.currency}</span>
-                            </>
-                          }
-                        />
-                      )}
-                      <p className="text-xs text-muted-foreground">
-                        {t("dashboard:usage_subscription_equivalent_disclaimer")}
-                      </p>
+                      <p className="text-xs text-muted-foreground">{t("dashboard:usage_cost_subscription_note")}</p>
                     </>
                   ) : detail.cost_amount === null ? (
                     <>
@@ -509,7 +494,7 @@ export function UsageRecordDetailModal({
                   ) : (
                     <>
                       <p className="num text-xl text-foreground">
-                        {formatCurrencyAmount(detail.currency, detail.cost_amount, { maximumFractionDigits: 4 })}
+                        {formatUsageAmount(detail.currency, detail.cost_amount)}
                         <span className="ml-1.5 text-xs text-muted-foreground">{detail.currency}</span>
                       </p>
                       <p className="text-xs text-muted-foreground">{t("dashboard:usage_detail_cost_hint")}</p>

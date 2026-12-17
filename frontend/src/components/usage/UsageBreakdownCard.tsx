@@ -7,7 +7,8 @@ import { Button } from "@/components/ui/button";
 import type { UsageStatsBlock, UsageSummary } from "@/types";
 import { viewPatch } from "@/stores/usage-records-store";
 import type { UsageRecordsFilters } from "@/stores/usage-records-store";
-import { costEntries, formatCurrencyAmount } from "@/utils/providers/cost-format";
+import { UsageCostCell } from "./UsageCostCell";
+import { usageCostParts } from "./usage-cost";
 import { formatRatio, projectTitleResolver, providerLabelResolver, usageProjectLabel } from "./usage-record-format";
 
 type BreakdownDim = "project" | "provider" | "model";
@@ -26,7 +27,7 @@ const NAME_COL_KEYS: Record<BreakdownDim, string> = {
 
 const LOW_SUCCESS_RATE = 0.85;
 
-const GRID_CLS = "grid grid-cols-[minmax(0,1fr)_3.5rem_4rem_6rem] items-center gap-x-2";
+const GRID_CLS = "grid grid-cols-[minmax(0,1fr)_4rem_5rem_8rem] items-center gap-x-2";
 
 interface BreakdownRowView {
   key: string;
@@ -64,7 +65,7 @@ export function UsageBreakdownCard({
 
   return (
     <section aria-label={t("usage_breakdown_title")} className="flex min-w-0 flex-col gap-3 rounded-xl border border-border bg-card p-4">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-medium">{t("usage_breakdown_title")}</h3>
         <div role="group" aria-label={t("usage_breakdown_dim_label")} className="flex items-center gap-1">
           {DIMS.map((option) => {
@@ -88,7 +89,7 @@ export function UsageBreakdownCard({
         <p className="py-6 text-center text-sm text-muted-foreground">{t("usage_breakdown_empty")}</p>
       ) : (
         <div className="flex flex-col">
-          <div className={cn(GRID_CLS, "border-b border-border px-2 pb-1.5 text-xs font-medium whitespace-nowrap text-muted-foreground")}>
+          <div className={cn(GRID_CLS, "border-b border-border px-2 pb-1.5 text-xs font-medium wrap-anywhere text-muted-foreground")}>
             <span>{t(NAME_COL_KEYS[dim])}</span>
             <span className="text-right">{t("usage_breakdown_col_calls")}</span>
             <span className="text-right">{t("usage_kpi_success_rate")}</span>
@@ -130,9 +131,9 @@ function BreakdownRow({
       />
       <span className="relative flex min-w-0 items-baseline gap-1.5 text-left">
         <TruncatedText text={row.name} focusable={row.filters === null} />
-        {row.sub && <span className="shrink-0 text-xs text-muted-foreground">{row.sub}</span>}
+        {row.sub && <span className="max-w-1/2 truncate text-xs text-muted-foreground" title={row.sub}>{row.sub}</span>}
       </span>
-      <span className="num relative text-right">{row.stats.calls}</span>
+      <span className="num relative text-right wrap-anywhere">{row.stats.calls}</span>
       <span
         className={cn(
           "num relative text-right",
@@ -141,7 +142,7 @@ function BreakdownRow({
       >
         {formatRatio(row.stats.success_rate, i18n.language)}
       </span>
-      <CostCell cost={row.stats.cost} unpricedCalls={row.stats.unpriced_calls} primary={primary} />
+      <UsageCostCell {...usageCostParts(row.stats, primary)} />
     </>
   );
 
@@ -165,44 +166,6 @@ function BreakdownRow({
     >
       {content}
     </button>
-  );
-}
-
-function CostCell({
-  cost,
-  unpricedCalls,
-  primary,
-}: {
-  cost: Record<string, number>;
-  unpricedCalls: number;
-  primary: string | null;
-}) {
-  const { t } = useTranslation("dashboard");
-  const entries = costEntries(cost);
-  const others = entries.filter(([currency]) => currency !== primary);
-  const main = primary ? formatCurrencyAmount(primary, cost[primary] ?? 0) : "—";
-  const othersText = others
-    .map(([currency, amount]) => formatCurrencyAmount(currency, amount))
-    .join(" + ");
-  return (
-    <span className="num relative text-right">
-      {main}
-      {unpricedCalls > 0 && (
-        <span className="block text-xs text-muted-foreground">
-          {t("usage_breakdown_unpriced", { count: unpricedCalls })}
-        </span>
-      )}
-      {others.length > 0 && (
-        <>
-          <span aria-hidden="true" className="ml-1 text-xs text-muted-foreground">
-            +{others.length}
-          </span>
-          <span className="sr-only">
-            {` ${t("usage_breakdown_cost_others", { amounts: othersText })}`}
-          </span>
-        </>
-      )}
-    </span>
   );
 }
 

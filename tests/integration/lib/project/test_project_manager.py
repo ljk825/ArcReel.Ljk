@@ -1,3 +1,4 @@
+import asyncio
 import json
 import shutil
 from pathlib import Path
@@ -8,8 +9,9 @@ import pytest
 from lib.artifacts.artifact_manifest import ArtifactKey, ArtifactManifestEntry, ProjectArtifactManifestAdapter
 from lib.backends.providers import CallPurpose
 from lib.project.project_manager import ProjectManager
+from lib.project.project_store import OverviewInputsChangedError
 from lib.script.script_structure_validator import ScriptStructureValidationError
-from tests.fakes import use_text_generator
+from tests.fakes import FakeTextGenerator, use_text_generator
 
 pytestmark = pytest.mark.usefixtures("bound_db_factory")
 
@@ -107,11 +109,11 @@ class TestProjectManager:
         before_script = script_path.read_bytes() if script_path.exists() else None
         before_project = (project_dir / "project.json").read_bytes()
         invalid = _narration_script("E1S01")
-        invalid["segments"][0]["duration_seconds"] = 999
+        invalid["segments"][0]["duration_seconds"] = -1
 
         if write_mode == "locked":
             with pytest.raises(ScriptStructureValidationError), pm.locked_script("demo", "episode_1.json") as script:
-                script["segments"][0]["duration_seconds"] = 999
+                script["segments"][0]["duration_seconds"] = -1
         else:
             with pytest.raises(ScriptStructureValidationError):
                 pm.save_script("demo", invalid, "episode_1.json")
@@ -121,11 +123,11 @@ class TestProjectManager:
 
         if write_mode == "locked":
             with pm.locked_script("demo", "episode_1.json", validate=False) as script:
-                script["segments"][0]["duration_seconds"] = 999
+                script["segments"][0]["duration_seconds"] = -1
         else:
             pm.save_script("demo", invalid, "episode_1.json", validate=False)
 
-        assert pm.load_script("demo", "episode_1.json")["segments"][0]["duration_seconds"] == 999
+        assert pm.load_script("demo", "episode_1.json")["segments"][0]["duration_seconds"] == -1
 
     @pytest.mark.asyncio
     async def test_generate_overview_declares_project_overview_purpose(self, tmp_path, monkeypatch):
@@ -134,6 +136,7 @@ class TestProjectManager:
         pm = ProjectManager(tmp_path / "projects")
         pm.create_project("demo")
         pm.create_project_metadata("demo", "Demo")
+        pm.update_project("demo", lambda p: p.update(whole_source_files=[{"source_file": "source/1.txt"}]))
         _write(pm.get_project_path("demo") / "source" / "1.txt", "source body")
         captured: dict[str, object] = {}
         original_create = TextGenerator.create
@@ -298,23 +301,75 @@ class TestProjectManager:
         assert ep1_entry["title"] == "第一集原标题"
         assert ep1_entry["script_file"] == "scripts/episode_1.json"
 
-    @pytest.mark.parametrize("lang", ["zh", "en", "vi"])
+    @pytest.mark.parametrize(
+        ("lang", "source"),
+        [
+            ("en", "The last train leaves at dawn."),
+            ("zh", "末班列车在黎明出发。"),
+            ("vi", "Chuyến tàu cuối cùng rời ga lúc bình minh."),
+            ("ru", "Последний поезд уходит на рассвете."),
+        ],
+    )
     @pytest.mark.asyncio
-    async def test_generate_overview_source_language_synced(self, tmp_path, monkeypatch, lang):
+    async def test_first_overview_uses_and_records_source_language(self, tmp_path, monkeypatch, lang, source):
         pm = ProjectManager(tmp_path / "projects")
         pm.create_project("demo")
         pm.create_project_metadata("demo", "Demo")
-        _write(pm.get_project_path("demo") / "source" / "1.txt", "source body")
+        pm.update_project("demo", lambda p: p.update(whole_source_files=[{"source_file": "source/1.txt"}]))
+        _write(pm.get_project_path("demo") / "source" / "1.txt", source)
+        response = {"synopsis": source, "genre": "", "theme": "", "world_setting": "", "language": lang}
+        generator = FakeTextGenerator(json.dumps(response))
+        use_text_generator(monkeypatch, generator.create)
 
-        async def _fake_create_backend(*args, **kwargs):
-            return _FakeTextBackend(language=lang), SimpleNamespace(
+        overview = await pm.generate_overview("demo")
+
+        (request,) = generator.requests
+        assert source in request.prompt
+        assert "概述使用的语言：源文语言" in request.prompt
+        assert "language 填写源文的语言代码" in request.prompt
+        assert overview["language"] == lang
+        assert pm.load_project("demo")["source_language"] == lang
+
+    @pytest.mark.parametrize("when", ["before", "during"])
+    @pytest.mark.asyncio
+    async def test_overview_preserves_explicit_project_language(self, tmp_path, monkeypatch, when):
+        pm = ProjectManager(tmp_path / "projects")
+        pm.create_project("demo")
+        pm.create_project_metadata("demo", "Demo")
+        pm.update_project("demo", lambda p: p.update(whole_source_files=[{"source_file": "source/1.txt"}]))
+        _write(pm.get_project_path("demo") / "source" / "1.txt", "The last train leaves at dawn.")
+
+        def choose_vietnamese():
+            pm.update_project("demo", lambda project: project.update(source_language="vi"))
+
+        if when == "before":
+            choose_vietnamese()
+
+        class OverviewBackend(_FakeTextBackend):
+            async def generate(self, request):
+                if when == "during":
+                    await asyncio.to_thread(choose_vietnamese)
+                return await super().generate(request)
+
+        backend = OverviewBackend(language="en")
+
+        async def create_backend(*args, **kwargs):
+            return backend, SimpleNamespace(
                 provider_id="gemini-aistudio", max_output_tokens=None, is_custom=False, reasoning_effort=None
             )
 
-        monkeypatch.setattr("lib.backends.text_generator.resolve_and_assemble_text", _fake_create_backend)
-        overview = await pm.generate_overview("demo")
-        assert overview["language"] == lang
-        assert pm.load_project("demo")["source_language"] == lang
+        monkeypatch.setattr("lib.backends.text_generator.resolve_and_assemble_text", create_backend)
+
+        if when == "during":
+            with pytest.raises(OverviewInputsChangedError):
+                await pm.generate_overview("demo")
+            assert not pm.load_project("demo").get("overview")
+        else:
+            overview = await pm.generate_overview("demo")
+            assert overview["language"] == "en"
+        assert pm.load_project("demo")["source_language"] == "vi"
+        assert backend.last_request is not None
+        assert ("概述使用的语言：vi" if when == "before" else "概述使用的语言：源文语言") in backend.last_request.prompt
 
     @pytest.mark.asyncio
     async def test_generate_overview_invalid_language_raises(self, tmp_path, monkeypatch):
@@ -324,6 +379,7 @@ class TestProjectManager:
         pm = ProjectManager(tmp_path / "projects")
         pm.create_project("demo")
         pm.create_project_metadata("demo", "Demo")
+        pm.update_project("demo", lambda p: p.update(whole_source_files=[{"source_file": "source/1.txt"}]))
         _write(pm.get_project_path("demo") / "source" / "1.txt", "source body")
 
         async def _fake_create_backend(*args, **kwargs):
@@ -342,14 +398,14 @@ class TestProjectManager:
             ("drama", ("screenplay", "screenplay"), "screenplay"),
             ("drama", ("novel", "screenplay"), "novel"),
             ("drama", (None, None), "novel"),
-            ("narration", ("screenplay", "screenplay"), "novel"),
+            ("narration", ("screenplay", "screenplay"), "screenplay"),
         ],
     )
     @pytest.mark.asyncio
     async def test_generate_overview_routes_prompt_by_source_kinds(
         self, tmp_path, monkeypatch, content_mode, kinds, expected
     ):
-        """剧情演绎全部源文都是剧本时 overview 走「提取优先」分支；混合、缺省或非剧情演绎按小说口径。"""
+        """所有创作类型按原文类型生成设定。混合、缺省时按小说处理。"""
         from lib.prompts.prompt_builders_script import build_overview_prompt
 
         pm = ProjectManager(tmp_path / "projects")
@@ -387,6 +443,7 @@ async def test_generate_overview_raises_on_non_utf8_source(tmp_path):
     pm.create_project("demo")
     pm.create_project_metadata("demo", "Demo")
     bad = pm.get_project_path("demo") / "source" / "broken.txt"
+    pm.update_project("demo", lambda p: p.update(whole_source_files=[{"source_file": "source/broken.txt"}]))
     bad.write_bytes(random.Random(42).randbytes(4000))
 
     with pytest.raises(SourceDecodeError) as exc_info:

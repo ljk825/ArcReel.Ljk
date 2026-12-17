@@ -1,4 +1,4 @@
-"""用户修改层：模型条目的用户副本的读写与装入（docs/adr/0099）。
+"""用户修改层：模型条目的用户副本的读写与装入（ADR 0013）。
 
 用户修改模型信息时存下整个条目的副本，这个条目从此停止跟随官方；恢复官方数据即丢弃副本。副本存在用户条目表里，
 格式与目录数据相同。写入后由调用方提交事务，再调用 :func:`reload_user_entries` 把副本装入目录查询；读目录的代码
@@ -22,6 +22,7 @@ from arcreel_catalog_core import (
     dump_entry,
     parse_entry,
 )
+from lib.capabilities.duration_input import duration_input_limit_error
 from lib.catalog import query as catalog
 from lib.db.repositories.catalog_user_entry_repo import CatalogUserEntryRepository
 
@@ -81,6 +82,11 @@ class _Unset(Enum):
 UNSET: Final = _Unset.UNSET
 
 
+def _check_duration_input(facts: Mapping[str, object]) -> None:
+    if error := duration_input_limit_error(facts):
+        raise EntryEditRejected("duration_input_limit", **error)
+
+
 def edited_entry(
     current: CatalogEntry,
     *,
@@ -97,6 +103,7 @@ def edited_entry(
     if display_name is not None:
         raw["display_name"] = display_name.strip()
     if facts is not None:
+        _check_duration_input(facts)
         raw["facts"] = {**cast("dict[str, object]", raw["facts"]), **facts}
     if price is None:
         raw.pop("price", None)
@@ -125,7 +132,7 @@ def new_entry(
     """用户手动填写的新条目：``facts`` 缺省的字段取该媒体类型的默认值，``price`` 不填即未定价。
 
     显示名为空时用模型名。按目录数据的格式校验，不合法时抛 :class:`EntryEditRejected`；目录里已有同名的模型
-    （官方模型名与模型别名按 ``docs/adr/0105`` 归一化后相同）时抛 ``catalog_entry_exists``，请用户直接选择。
+    （官方模型名与模型别名归一化后相同）时抛 ``catalog_entry_exists``，请用户直接选择。
     """
     maker, name = maker.strip(), name.strip()
     if media_type not in MEDIA_TYPES:
@@ -134,6 +141,7 @@ def new_entry(
         raise EntryEditRejected("catalog_entry_invalid", field="maker")
     if not name:
         raise EntryEditRejected("catalog_entry_invalid", field="name")
+    _check_duration_input(facts or {})
     raw: dict[str, object] = {
         "maker": maker,
         "name": name,

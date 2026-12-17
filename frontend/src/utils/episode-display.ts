@@ -30,17 +30,14 @@ export function episodePosition(episodes: EpisodeLedger, episodeId: number): num
   return index < 0 ? null : index + 1;
 }
 
-export function episodeDisplayName(episodes: EpisodeLedger, episodeId: number, t: TFunction): string {
-  const title = episodes.find((entry) => entry.episode === episodeId)?.title?.trim();
-  if (title) return title;
+export function episodeDisplayName(episodes: EpisodeLedger, episodeId: number, t: TFunction, numbered = false): string {
   const position = episodePosition(episodes, episodeId);
+  const title = episodes.find((entry) => entry.episode === episodeId)?.title?.trim()
+    .replace(/^(?:(?:第\s*\d+\s*集|Episode\s*\d+(?=[·:：、\-–\s]|$))[·:：、\-–\s]*)+/i, "");
+  if (title) return numbered ? t("dashboard:studio_episode_full", { episode: position, title }) : title;
   return position === null
     ? t("common:episode_unlisted_name")
     : t("common:episode_position_name", { position });
-}
-
-export function episodeAgentRef(episodes: EpisodeLedger, episodeId: number, t: TFunction): string {
-  return t("common:episode_agent_ref", { name: episodeDisplayName(episodes, episodeId, t), id: episodeId });
 }
 
 export function itemIdWithinEpisode(itemId: string): string {
@@ -108,19 +105,6 @@ export function episodeItemLabel(
   return `${episodeDisplayName(episodes, episodeId, t)} · ${within}`;
 }
 
-export function episodeItemAgentRef(
-  itemId: string,
-  scripts: ProjectScripts,
-  t: TFunction,
-  episodes?: EpisodeLedger,
-): string {
-  const item = findEpisodeItem(scripts, itemId);
-  const label = itemPositionLabel(episodeItemKind(itemId), item?.position ?? null, t);
-  const episodeId = parseItemIdEpisode(itemId);
-  const named = episodes && episodeId !== null ? `${episodeDisplayName(episodes, episodeId, t)} · ${label}` : label;
-  return t("common:item_agent_ref", { label: named, id: itemId });
-}
-
 export function episodeItemRefLabel(
   itemId: string,
   ref: EpisodeItemRef | null | undefined,
@@ -140,11 +124,4 @@ export function episodeItemRefLabel(
 
 export function itemIdsInEpisodeText(text: string): string {
   return text.replace(/(?<![A-Za-z0-9])E\d+([A-Z](?:\d+|##))/g, "$1");
-}
-
-export function itemIdsAsPositionsInText(text: string, scripts: ProjectScripts, t: TFunction): string {
-  const positioned = text.replace(/(?<![A-Za-z0-9])E\d+[SU]\d+(?:_\d+)?(?![A-Za-z0-9])/g, (itemId) =>
-    itemPositionLabel(episodeItemKind(itemId), findEpisodeItem(scripts, itemId)?.position ?? null, t),
-  );
-  return itemIdsInEpisodeText(positioned);
 }

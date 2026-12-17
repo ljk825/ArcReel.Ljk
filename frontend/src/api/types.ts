@@ -1,7 +1,7 @@
 
 import type {
   TaskProgress,
-  AssistantSessionResumedPayload,
+  AssistantSessionActivityPayload,
   EpisodeScript,
   ModelSettingEntry,
   NarrationDelivery,
@@ -68,21 +68,37 @@ export type ScriptEditOperation =
   | { op: "update"; id: string; fields: Record<string, unknown> }
   | { op: "insert_after"; after_id: string | null; item: Record<string, unknown> }
   | { op: "move_after"; id: string; after_id: string | null }
-  | { op: "remove"; id: string };
+  | { op: "remove"; id: string }
+  | { op: "split"; id: string; parts: Record<string, unknown>[] }
+  | { op: "undo" | "restore" | "undo_generation"; revision: number };
+
+export interface ScriptRevision {
+  number: number;
+  author: { kind: "creator" | "arcreel_agent" | "external_agent" };
+  summary: string;
+  changed_ids: string[];
+  anchors: (string | null)[];
+  moved_ids: string[];
+  created_at: string;
+  generation_id: string | null;
+}
 
 export interface ScriptEditCommand {
+  expected_script_file?: string;
   script?: string;
   episode?: number;
-  expected_revision: string;
+  expected_revision: number;
   operations: ScriptEditOperation[];
 }
 
 export interface EpisodeScriptSnapshot {
   script: EpisodeScript;
-  revision: string;
+  revision: number;
 }
 
 export interface VersionInfo {
+  generation_prompt?: string | null;
+  kept_from_older_prompt?: boolean;
   version: number;
   filename: string;
   file?: string;
@@ -90,7 +106,7 @@ export interface VersionInfo {
   file_size: number;
   is_current: boolean;
   restorable?: boolean;
-  presentation_available?: boolean;
+  artifact_image_basis?: { inputs?: { asset?: { description?: string } } };
   file_url?: string;
   prompt?: string;
   restored_from?: number;
@@ -111,7 +127,7 @@ export interface ProjectEventStreamOptions {
   onTaskProgress?: (payload: TaskProgress) => void;
   onChanges?: (payload: ProjectChangeBatchPayload) => void;
   onProjectDeleted?: (payload: ProjectDeletedPayload) => void;
-  onAssistantSessionResumed?: (payload: AssistantSessionResumedPayload) => void;
+  onAssistantSessionActivity?: (payload: AssistantSessionActivityPayload) => void;
   onError?: (error: SseStreamError) => void;
 }
 
@@ -184,12 +200,12 @@ export interface AgentProfileStatus {
 }
 
 export interface CreateProjectPayload {
+  from_idea?: boolean;
   title: string;
   name?: string;
   content_mode?: "narration" | "drama" | "ad";
   aspect_ratio?: "9:16" | "16:9";
   generation_mode: GenerationRoute;
-  grid_storyboard?: boolean;
   speech_rate_units_per_second?: number | null;
   default_duration?: number | null;
   episode_target_duration?: number | null;

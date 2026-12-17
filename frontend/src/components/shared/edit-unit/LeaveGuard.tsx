@@ -37,6 +37,7 @@ export type { ConfirmLeaveOptions, LeaveAction, LeaveGuardOptions };
 
 interface LeaveRequest extends ConfirmLeaveOptions {
   unitIds: string[];
+  canSave: boolean;
   title?: string;
   proceed: LeaveAction;
 }
@@ -56,14 +57,14 @@ function isPromise(value: unknown): value is Promise<boolean> {
   return typeof (value as Promise<boolean> | undefined)?.then === "function";
 }
 
-export function useLeaveGuard({ scope, dirty, saving, save, discard, title, allowNavigation }: LeaveGuardOptions): boolean {
+export function useLeaveGuard({ scope, dirty, saving, save, discard, title, saveLabel, allowNavigation }: LeaveGuardOptions): boolean {
   const registry = useContext(LeaveGuardContext);
   const id = useId();
   const [discarding, setDiscarding] = useState(false);
   useEffect(() => {
     if (!registry) return;
-    return registry.register(id, { scope, dirty, saving, save, discard, title, allowNavigation, setDiscarding });
-  }, [registry, id, scope, dirty, saving, save, discard, title, allowNavigation]);
+    return registry.register(id, { scope, dirty, saving, save, discard, title, saveLabel, allowNavigation, setDiscarding });
+  }, [registry, id, scope, dirty, saving, save, discard, title, saveLabel, allowNavigation]);
   return discarding;
 }
 
@@ -180,8 +181,9 @@ export function LeaveGuardProvider({ children }: { children: ReactNode }) {
         void proceed();
         return;
       }
-      const title = unitIds.length === 1 ? unitsRef.current.get(unitIds[0])?.title : undefined;
-      setRequest({ unitIds, title, proceed, saveLabel: options.saveLabel });
+      const singleUnit = unitIds.length === 1 ? unitsRef.current.get(unitIds[0]) : undefined;
+      const canSave = units.every(([, unit]) => !unit.dirty || unit.save !== null);
+      setRequest({ unitIds, canSave, title: singleUnit?.title, proceed, saveLabel: options.saveLabel ?? singleUnit?.saveLabel });
       setOpen(true);
     },
     [leavingUnits],
@@ -213,9 +215,8 @@ export function LeaveGuardProvider({ children }: { children: ReactNode }) {
         };
       },
       confirmLeave: (proceed, options) => requestLeave(proceed, options),
-      hasUnsavedChanges: () => dirtyUnitIds().length > 0,
     };
-  }, [evaluateLeave, requestLeave, dirtyUnitIds]);
+  }, [evaluateLeave, requestLeave]);
 
   const aroundNav = useCallback<AroundNavHandler>(
     (go, to, options) => {
@@ -280,7 +281,7 @@ export function LeaveGuardProvider({ children }: { children: ReactNode }) {
     try {
       for (const id of request.unitIds) {
         const unit = unitsRef.current.get(id);
-        if (unit && !(await unit.save())) {
+        if (unit && !(await unit.save?.())) {
           saved = false;
           break;
         }
@@ -313,10 +314,12 @@ export function LeaveGuardProvider({ children }: { children: ReactNode }) {
             <AlertDialogAction variant="destructive" disabled={saving} onClick={discardAll}>
               {t("discard_changes")}
             </AlertDialogAction>
-            <AlertDialogAction disabled={saving} onClick={() => void saveAll()}>
-              {saving ? <Loader2 aria-hidden data-icon="inline-start" className="animate-spin" /> : null}
-              {request?.saveLabel ?? t("save_and_leave")}
-            </AlertDialogAction>
+            {request?.canSave && (
+              <AlertDialogAction disabled={saving} onClick={() => void saveAll()}>
+                {saving ? <Loader2 aria-hidden data-icon="inline-start" className="animate-spin" /> : null}
+                {request.saveLabel ?? t("save_and_leave")}
+              </AlertDialogAction>
+            )}
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

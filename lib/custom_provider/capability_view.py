@@ -1,4 +1,4 @@
-"""供应商模型 Sheet 上「这个供应商支持的参数」：每个维度的原值、能力覆盖与生效值（docs/adr/0104、0106）。
+"""供应商模型 Sheet 上「这个供应商支持的参数」：每个维度的原值、能力覆盖与生效值（ADR 0015）。
 
 原值是没有能力覆盖时运行时采用的值：模型事实取对应条目，对应不上条目时取运行时回落（可选时长取按名字推断的
 预设，其余维度未收录，记为 ``None``）；通道事实取调用通道或调用端点的声明。生效值是原值叠加能力覆盖的结果，
@@ -14,7 +14,7 @@
 输入能力只由节点绑定决定；图片同样展示文生图、图生图与参考图上限三维，只读。
 
 只有用户负责的供应商模型可以修改：自定义供应商的模型，以及内置供应商下用户添加的模型。ComfyUI 端点只开放视频
-的可选时长，且端点驱动不了时长时这一维也不开放（docs/adr/0082）。图片的文生图、图生图只开放调用通道实现了的
+的可选时长，且端点驱动不了时长时这一维也不开放（ADR 0014）。图片的文生图、图生图只开放调用通道实现了的
 那一维：通道没实现的能力覆盖为开启也打不开。
 """
 
@@ -37,6 +37,7 @@ from lib.backends.image_capabilities import (
 )
 from lib.backends.text_backends.reasoning import text_endpoint
 from lib.backends.video_capabilities import resolve_video_model, video_endpoint
+from lib.capabilities.duration_input import duration_input_limit_error
 from lib.capabilities.kernel import (
     AudioProtocol,
     CapabilitySnapshot,
@@ -422,6 +423,8 @@ def validate_snapshot_overrides(
     explicit: bool = True,
 ) -> dict[str, object] | None:
     """用纯能力快照校验模型能力覆盖，失败时抛出带具体本地化原因的 :class:`OverrideRejected`。"""
+    if explicit and snapshot.media == "video" and (error := duration_input_limit_error(overrides)):
+        raise OverrideRejected("duration_input_limit", **error)
     effective = (
         overrides if (explicit or carried) else snapshot.endpoint.filter_overrides(overrides, snapshot.model_facts)
     )

@@ -4,6 +4,7 @@ import type {
   ProjectData,
   ProjectEventSnapshotPayload,
   ProjectSummary,
+  WorkflowMigrationReport,
 } from "@/types";
 
 export type RefreshProjectResult = "success" | "failed" | "cancelled";
@@ -15,7 +16,7 @@ export interface ActiveEpisodeScriptState {
   episode: number | null;
   scriptFile: string | null;
   status: ActiveEpisodeScriptStatus;
-  revision: string | null;
+  revision: number | null;
   error: string | null;
   generation: number;
 }
@@ -37,6 +38,7 @@ export interface RefreshProjectOptions {
 
 export interface LoadEpisodeScriptOptions {
   force?: boolean;
+  background?: boolean;
   speculative?: boolean;
   onError?: (err: unknown) => void;
 }
@@ -59,6 +61,7 @@ export interface ProjectsState {
 
   currentProjectName: string | null;
   currentProjectData: ProjectData | null;
+  migrationReport: WorkflowMigrationReport | null;
   previewAssets: Record<string, ArtifactCount> | null;
   currentScripts: Record<string, EpisodeScript>;
   activeEpisodeScript: ActiveEpisodeScriptState;

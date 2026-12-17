@@ -14,10 +14,7 @@ from typing import Any, ClassVar, Literal
 
 from arcreel_catalog_core import ReasoningEffort
 from lib.agent.agent_memory_paths import project_memory_dir
-from lib.agent.permissions import (
-    DEFAULT_PERMISSION_MODE,
-    PermissionMode,
-)
+from lib.agent.permissions import ApprovalCategory, PermissionMode
 from lib.agent.pricing import AgentPricing, UpstreamApiBinding, build_anthropic_env
 from lib.agent.protocols import AgentCredentialType, AgentSourceKind, WireProtocol
 from lib.billing.metering import Usage, token_usage
@@ -27,6 +24,7 @@ from lib.db.repositories.mcp_server_repo import McpServerRepository
 from lib.db.repositories.usage_repo import AgentModelCall
 from lib.infra.logging_utils import redact_diagnostic_text
 from lib.mcp_registry.models import ResolvedMcpServer
+from server.agent_runtime.authorization import SessionPermissions
 from server.agent_runtime.context_usage import (
     ContextUsageTracker,
 )
@@ -47,7 +45,8 @@ from server.agent_runtime.failure_observation import (
 )
 from server.agent_runtime.models import (
     ContextUsageSnapshot,
-    QueuedMessage,
+    InFlightInput,
+    SessionAttention,
     SessionStatus,
 )
 from server.agent_runtime.usage_extraction import ModelTurnUsage, TurnUsageMeter
@@ -57,7 +56,6 @@ from server.services.sse_channel import EvictNonCriticalAndSignal, SseChannel
 logger = logging.getLogger(__name__)
 
 
-APPROVAL_ALWAYS_SETTING_KEY = "agent_approval_always_rules"
 _EMBEDDED_AGENT_TOKEN_EXPIRY_SECONDS = 15 * 60
 _DEFAULT_EMBEDDED_API_BASE = "http://127.0.0.1:1241/api/v1"
 
@@ -72,10 +70,6 @@ class UnrecordedMessageError(Exception):
 
 class QueuedMessageNotFoundError(Exception):
     """Queued message not found in the active session."""
-
-
-class QueuedMessageWithdrawalPendingError(Exception):
-    """Withdrawal for this queued message is already in progress."""
 
 
 class SessionBusyError(RuntimeError):
@@ -120,8 +114,6 @@ class AgentStartupError(RuntimeError):
 
 
 SwitchMode = Literal["hot", "reconnect", "noop"]
-WithdrawalOutcome = Literal["withdrawn", "accepted"]
-SendNowOutcome = Literal["sent", "accepted"]
 
 
 def make_agent_startup_error(
@@ -185,22 +177,6 @@ def extract_title_from_content(content: str | list[dict[str, Any]], max_len: int
     if len(text) <= max_len:
         return text
     return text[: max_len - 1] + "…"
-
-
-def approval_rule_key(category: str, tool_name: str) -> str:
-    return f"{category}:{tool_name.strip().lower()}"
-
-
-def parse_always_rules(raw: str | None) -> set[str]:
-    if not raw or not raw.strip():
-        return set()
-    try:
-        data = json.loads(raw)
-        if isinstance(data, list):
-            return {str(item) for item in data if isinstance(item, str) and item}
-    except ValueError:
-        pass
-    return set()
 
 
 def make_session_channel() -> SseChannel:
@@ -304,7 +280,6 @@ class PendingApproval:
     approval_id: str
     request: ApprovalRequest
     decision_future: asyncio.Future[ApprovalResolution]
-    submitting: bool = False
 
 
 _CREDENTIAL_FINGERPRINT_SALT = secrets.token_bytes(16)
@@ -341,13 +316,18 @@ class ManagedSession:
     channel: SseChannel = field(default_factory=make_session_channel)
     pending_questions: dict[str, PendingQuestion] = field(default_factory=dict)
     pending_approvals: dict[str, PendingApproval] = field(default_factory=dict)
-    session_allowed_rules: set[str] = field(default_factory=set)
-    queued_messages: list[QueuedMessage] = field(default_factory=list)
+    session_allowed_rules: set[ApprovalCategory] = field(default_factory=set)
+    awaiting_receipts: dict[str, InFlightInput] = field(default_factory=dict)
+    accepted_pending_log: dict[str, InFlightInput] = field(default_factory=dict)
     sent_message_entries: dict[str, str] = field(default_factory=dict)
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     entry_pipeline: SessionEntryPipeline | None = None
     initial_user_log_entry: dict[str, Any] | None = None
     last_user_prompt: str = ""
+    # 大厅定位只随本次驻留期间引擎接纳的消息变化，不写入会话或提示词。
+    active_episode: int | None = None
+    pending_episode: tuple[str, int | None] | None = None
+    queued_episodes: dict[str, int] = field(default_factory=dict)
     agent_pricing: AgentPricing = field(default_factory=AgentPricing)
     billing_mode: str = "metered"
     credential_fingerprint: str | None = None
@@ -359,11 +339,13 @@ class ManagedSession:
     wire_protocol: WireProtocol | None = None
     state_namespace: str | None = None
     account_ref: str | None = None
-    permission_mode: PermissionMode = DEFAULT_PERMISSION_MODE
+    permissions: SessionPermissions = field(default_factory=SessionPermissions)
+
     model: str | None = None
     reasoning_effort: ReasoningEffort | None = None
     mcp_token: str | None = None
     engine_turn_open: bool = False
+    deferred_idle: bool = False
     usage_meter: TurnUsageMeter = field(default_factory=lambda: TurnUsageMeter(resumed=False))
     context_usage: ContextUsageSnapshot | None = None
     persisted_context_usage: ContextUsageSnapshot | None = None
@@ -387,6 +369,15 @@ class ManagedSession:
         "approval_resolved",
     }
 
+    @property
+    def permission_mode(self) -> PermissionMode:
+        return self.permissions.mode
+
+    def accept_episode(self, command: str) -> None:
+        if self.pending_episode and self.pending_episode[0] == command:
+            self.active_episode = self.pending_episode[1]
+            self.pending_episode = None
+
     def enter_running(self) -> bool:
         self._running_epoch += 1
         self.last_activity = time.monotonic()
@@ -396,35 +387,30 @@ class ManagedSession:
         self.turn_result = None
         return True
 
+    def attention(self) -> SessionAttention | None:
+        if any(not a.decision_future.done() for a in self.pending_approvals.values()):
+            return "approval"
+        if any(not q.answer_future.done() for q in self.pending_questions.values()):
+            return "question"
+        return None
+
     def can_evict(self, *, idle_before: float | None = None) -> bool:
         return (
             self.status != "running"
-            and not self.queued_messages
+            and not self.awaiting_receipts
             and not self.pending_questions
             and not self.pending_approvals
+            and not self.permissions.children
             and (idle_before is None or self.last_activity < idle_before)
         )
 
-    def find_queued_message(
-        self, *, cli_uuid: str | None = None, message_id: str | None = None
-    ) -> QueuedMessage | None:
-        for queued in self.queued_messages:
-            if (cli_uuid is not None and queued.cli_uuid == cli_uuid) or (
-                message_id is not None and queued.id == message_id
-            ):
-                return queued
-        return None
-
 
 __all__ = [
-    "APPROVAL_ALWAYS_SETTING_KEY",
     "AgentStartupError",
     "ManagedSession",
     "PendingApproval",
     "PendingQuestion",
     "QueuedMessageNotFoundError",
-    "QueuedMessageWithdrawalPendingError",
-    "SendNowOutcome",
     "SessionArchivedError",
     "SessionBusyError",
     "SessionCapacityError",
@@ -432,10 +418,8 @@ __all__ = [
     "SessionTranscriptTransferError",
     "SwitchMode",
     "UnrecordedMessageError",
-    "WithdrawalOutcome",
     "_credential_fingerprint",
     "agent_model_call",
-    "approval_rule_key",
     "build_append_system_prompt",
     "build_process_env_overrides",
     "content_text",
@@ -445,6 +429,5 @@ __all__ = [
     "load_session_mcp_servers",
     "make_agent_startup_error",
     "make_session_channel",
-    "parse_always_rules",
     "same_credential_fingerprint",
 ]

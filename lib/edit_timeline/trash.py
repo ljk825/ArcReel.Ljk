@@ -12,8 +12,9 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from lib.artifacts.artifact_manifest import ArtifactKind, ArtifactManifestEntry, ProjectArtifactManifestAdapter
+from lib.artifacts.artifact_manifest import ArtifactManifestEntry, ProjectArtifactManifestAdapter
 from lib.artifacts.artifact_registration import forget_timeline_render_artifacts, register_artifact_entries_atomically
+from lib.artifacts.manifest_types import TIMELINE_ARTIFACT_KINDS
 from lib.artifacts.rendered_artifact import timeline_renders_dir
 from lib.edit_timeline.model import TIMELINE_NAME_MAX_LENGTH, EditTimelineDocument
 from lib.edit_timeline.store import (
@@ -31,13 +32,17 @@ from lib.project.trash_restore import Landing, Restoration
 __all__ = ["EDIT_TIMELINE_KIND", "delete_edit_timeline", "take_edit_timeline"]
 
 EDIT_TIMELINE_KIND = "edit_timeline"
-_RENDER_KINDS = frozenset({ArtifactKind.EPISODE_FINAL_CUT, ArtifactKind.EPISODE_JIANYING_DRAFT})
 
 
 def delete_edit_timeline(project_dir: Path, document: EditTimelineDocument) -> project_trash.TrashRecord:
     """把一条剪辑时间线连同它的渲染产物移进项目回收站；调用方依次持有该集的锁与项目锁。"""
     renders = timeline_renders_dir(document.episode, document.id)
-    files = [document_relpath(document.episode, document.id), *_files_under(project_dir, renders)]
+    history = f"revisions/timeline/{document.id}"
+    files = [
+        document_relpath(document.episode, document.id),
+        *_files_under(project_dir, renders),
+        *_files_under(project_dir, history),
+    ]
     record = project_trash.record_deletion(
         project_dir,
         {"kind": EDIT_TIMELINE_KIND, "id": document.id, "episode": document.episode, "name": document.name},
@@ -46,6 +51,8 @@ def delete_edit_timeline(project_dir: Path, document: EditTimelineDocument) -> p
     )
     forget_timeline_render_artifacts(project_dir, document.id)
     _remove_empty_dirs(project_dir / renders)
+    (project_dir / history / ".index.json.lock").unlink(missing_ok=True)
+    _remove_empty_dirs(project_dir / history)
     return record
 
 
@@ -70,10 +77,12 @@ def take_edit_timeline(project_dir: Path, staged: Path, obj: Mapping[str, Any]) 
     require_episode()
     staged_renders = timeline_renders_dir(document.episode, document.id)
     render_files = _files_under(staged, staged_renders)
+    history = f"revisions/timeline/{document.id}"
+    snapshots = _files_under(staged, history)
     claims = {
         key: entry
         for key, entry in ProjectArtifactManifestAdapter(staged).snapshot_entries().items()
-        if key.kind in _RENDER_KINDS and key.components[1] == document.id
+        if key.kind in TIMELINE_ARTIFACT_KINDS and key.components[1] == document.id
     }
     store = EditTimelineStore(projects, project_dir.name)
 
@@ -85,10 +94,13 @@ def take_edit_timeline(project_dir: Path, staged: Path, obj: Mapping[str, Any]) 
             landed_id in taken_ids
             or not landing.free(document_relpath(document.episode, landed_id))
             or not landing.free(timeline_renders_dir(document.episode, landed_id))
+            or not landing.free(f"revisions/timeline/{landed_id}")
         ):
             landed_id = f"tl-{secrets.token_hex(4)}"
         names = {existing.name.casefold() for existing in store.list_documents(document.episode)}
         landed = document.model_copy(update={"id": landed_id, "name": _free_name(document.name, names)})
+        for rel in snapshots:
+            landing.place(staged / rel, f"revisions/timeline/{landed.id}" + rel[len(history) :], original=rel)
         landing.write_json(
             document_relpath(landed.episode, landed.id),
             landed.model_dump(mode="json"),
@@ -131,7 +143,7 @@ def _files_under(root: Path, rel_dir: str) -> list[str]:
     for dirpath, _dirnames, filenames in os.walk(root / rel_dir):
         for name in filenames:
             path = Path(dirpath) / name
-            if path.is_file() and not path.is_symlink():
+            if path.is_file() and not path.is_symlink() and name != ".index.json.lock":
                 found.append(path.relative_to(root).as_posix())
     return sorted(found)
 
@@ -139,5 +151,4 @@ def _files_under(root: Path, rel_dir: str) -> list[str]:
 def _remove_empty_dirs(directory: Path) -> None:
     for dirpath, _dirnames, _filenames in os.walk(directory, topdown=False):
         with contextlib.suppress(OSError):
-            # hard-delete: derived -- 文件都已移进项目回收站，只剩空目录
             os.rmdir(dirpath)

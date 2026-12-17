@@ -2,11 +2,13 @@ import type { TFunction } from "i18next";
 import { AgentFailureError, API } from "@/api";
 import type { AttachedImage } from "@/hooks/useImageAttachments";
 import { useAppStore } from "@/stores/app-store";
+import { composerDraftKey, hasActiveQueuedMessages } from "@/stores/assistant-store";
 import type {
   AgentSessionConfigPatch,
   ApprovalDecision,
   ImagePayload,
-  QueuedMessageWithdrawal,
+  QueuedMessage,
+  QueuedMessageAction,
 } from "@/types";
 import { errMsg, fallbackOnNonAbort } from "@/utils/async";
 import { uid } from "@/utils/id";
@@ -18,7 +20,6 @@ import {
   defaultsResponseToConfig,
   lastEntrySeq,
   parseContextUsage,
-  saveLastSessionId,
   sessionMetaToConfig,
   toImagePayloads,
 } from "./protocol";
@@ -31,6 +32,8 @@ export interface AssistantSessionActions {
     content: string,
     t: TFunction<"dashboard">,
     images?: AttachedImage[],
+    draftKey?: string,
+    episodeId?: number,
   ) => Promise<boolean>;
   rewriteMessage: (
     projectName: string | null,
@@ -52,22 +55,12 @@ export interface AssistantSessionActions {
     t: TFunction<"dashboard">,
     feedback?: string | null,
   ) => Promise<void>;
-  withdrawQueuedMessage: (
+  updateQueuedMessage: (
     projectName: string | null,
-    messageId: string,
-    intent: QueuedMessageWithdrawal,
+    message: QueuedMessage,
+    action: QueuedMessageAction,
     t: TFunction<"dashboard">,
-  ) => Promise<void>;
-  resendQueuedMessage: (
-    projectName: string | null,
-    messageId: string,
-    t: TFunction<"dashboard">,
-  ) => Promise<void>;
-  sendQueuedMessageNow: (
-    projectName: string | null,
-    messageId: string,
-    t: TFunction<"dashboard">,
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   interrupt: (projectName: string | null) => Promise<void>;
   updateSessionConfig: (
     projectName: string | null,
@@ -106,6 +99,8 @@ export function createAssistantSessionActions(deps: {
     content: string,
     t: TFunction<"dashboard">,
     images?: AttachedImage[],
+    draftKey?: string,
+    episodeId?: number,
   ): Promise<boolean> => {
     if ((!content.trim() && (!images || images.length === 0)) || store.getState().sending) {
       return false;
@@ -114,6 +109,10 @@ export function createAssistantSessionActions(deps: {
     const operation = lifecycle.sessionOperation(projectName);
     if (!projectName || !operation.isCurrent()) return false;
     let { sessionId } = operation;
+    if (draftKey && draftKey !== composerDraftKey(projectName, sessionId)) return false;
+    // 发送正文可能已附上画布引用，扣除已发部分时只认输入框原文。
+    const draft = draftKey ? store.getState().composerDrafts[draftKey] : undefined;
+    const submitted = draft?.text ?? "";
     store.getState().setSending(true);
     store.getState().setError(null);
     store.getState().setStartupFailure(null);
@@ -126,16 +125,9 @@ export function createAssistantSessionActions(deps: {
     const sessionConfigArg = buildDraftSessionConfigArg(draftConfig);
 
     try {
-      const result = sessionConfigArg
-        ? await API.sendAssistantMessage(
-            projectName,
-            content,
-            sessionId,
-            imagePayload,
-            clientKey,
-            sessionConfigArg,
-          )
-        : await API.sendAssistantMessage(projectName, content, sessionId, imagePayload, clientKey);
+      const result = await API.sendAssistantMessage(
+        projectName, content, sessionId, imagePayload, clientKey, sessionConfigArg, episodeId,
+      );
 
       if (!operation.isCurrent(sessionId)) return false;
       failedSend = null;
@@ -143,6 +135,16 @@ export function createAssistantSessionActions(deps: {
       store.getState().setMessagesLoading(false);
 
       const returnedSessionId = result.session_id;
+      const entryId = result.entry?.uuid ?? result.queued_message?.id;
+      const reference = draft?.reference;
+      if (entryId && reference && reference !== "dismissed") {
+        store.setState(s => ({ submittedRefs: { ...s.submittedRefs, [entryId]: reference } }));
+      }
+      // 首条消息先移交余稿再公布 ID，路由切换和补读消息都可能早于 sendMessage 返回。
+      if (draftKey) {
+        const target = sessionId ? draftKey : composerDraftKey(projectName, returnedSessionId);
+        store.getState().acceptComposerDraft(draftKey, submitted, target);
+      }
       if (!sessionId) {
         const newSession = buildOptimisticNewSession(
           projectName,
@@ -152,9 +154,18 @@ export function createAssistantSessionActions(deps: {
           t("image_message_session_title"),
         );
         store.getState().setCurrentSessionId(returnedSessionId);
-        lifecycle.writeSessions(projectName, [newSession, ...store.getState().sessions]);
+        // 首轮活动可能早于发送回执，侧栏已读到的会话和待确认状态优先。
+        const { sessions, sessionActivities } = store.getState();
+        if (!sessions.some((session) => session.id === returnedSessionId)) {
+          const activity = sessionActivities[returnedSessionId];
+          if (activity) {
+            newSession.status = activity.status;
+            newSession.attention = activity.attention;
+          }
+          lifecycle.writeSessions(projectName, [newSession, ...sessions]);
+        }
         store.getState().setIsDraftSession(false);
-        saveLastSessionId(projectName, returnedSessionId);
+        lifecycle.markLoaded(returnedSessionId);
         sessionId = returnedSessionId;
       }
 
@@ -177,10 +188,9 @@ export function createAssistantSessionActions(deps: {
       const acceptedId = result.queued_message?.id;
       const acceptedEntry =
         result.entry ?? (acceptedId ? store.getState().entries.find((e) => e.uuid === acceptedId) : undefined);
-      const discarded = !acceptedEntry && acceptedId !== undefined && store.getState().hasLeftQueue(acceptedId);
       const statusCursor = stream.getStatusCursor();
       if (
-        !discarded &&
+        (!acceptedId || acceptedEntry) &&
         (!acceptedEntry || statusCursor?.sessionId !== sessionId || statusCursor.seq < acceptedEntry.seq)
       ) {
         stream.setStatus("running");
@@ -253,7 +263,9 @@ export function createAssistantSessionActions(deps: {
       );
       lifecycle.writeSessions(projectName, [
         branch,
-        ...sessions.filter((s) => s.id !== originSessionId && s.id !== newSessionId),
+        ...sessions.filter((s) => s.id !== newSessionId).map((s) =>
+          s.id === originSessionId ? { ...s, archived_readonly: true } : s,
+        ),
       ]);
       store.getState().setSending(false);
 
@@ -375,17 +387,14 @@ export function createAssistantSessionActions(deps: {
     if (!projectName || !sessionId || !operation.isCurrent()) return;
 
     const state = store.getState();
-    if (state.pendingApprovals[0]?.approval_id !== approvalId || state.respondingApprovalId === approvalId) return;
+    if (state.respondingApprovalId || !state.pendingApprovals.some((item) => item.approval_id === approvalId)) return;
     state.setRespondingApprovalId(approvalId);
     state.setError(null);
 
     try {
-      const result = await API.respondAssistantApproval(projectName, sessionId, approvalId, decision, feedback);
+      await API.respondAssistantApproval(projectName, sessionId, approvalId, decision, feedback);
       if (!operation.isCurrent()) return;
       stream.removeApproval(approvalId);
-      if (result.status === "rule_saved") {
-        useAppStore.getState().pushToast(t("agent_approval_rule_saved_after_cancel"), "info");
-      }
     } catch (err) {
       if (!operation.isCurrent() || store.getState().respondingApprovalId !== approvalId) return;
       store.getState().setRespondingApprovalId(null);
@@ -393,74 +402,38 @@ export function createAssistantSessionActions(deps: {
     }
   };
 
-  const withdrawQueuedMessage = async (
+  const updateQueuedMessage = async (
     projectName: string | null,
-    messageId: string,
-    intent: QueuedMessageWithdrawal,
+    message: QueuedMessage,
+    action: QueuedMessageAction,
     t: TFunction<"dashboard">,
   ) => {
     const operation = lifecycle.sessionOperation(projectName);
     const { sessionId } = operation;
-    if (!projectName || !sessionId || !operation.isCurrent()) return;
-    if (intent === "edit") stream.trackPendingEdit(messageId);
+    if (!projectName || !sessionId || !operation.isCurrent()) return false;
     try {
-      const result = await API.withdrawQueuedMessage(projectName, sessionId, messageId, intent);
-      if (result.message && stream.consumePendingEdit(messageId)) {
-        store.getState().appendToComposer(result.message.content);
+      const result = await API.updateQueuedMessage(projectName, sessionId, message, action);
+      if (!operation.isCurrent()) return false;
+      if (action === "delete" || (typeof action === "object" && "text" in action)) {
+        const submittedRefs = { ...store.getState().submittedRefs };
+        delete submittedRefs[message.id];
+        store.setState({ submittedRefs });
       }
-      if (!operation.isCurrent()) return;
-      if (result.outcome === "accepted") {
-        useAppStore.getState().pushToast(t("queued_message_already_accepted"), "info");
-        return;
-      }
-      store.getState().removeQueuedMessage(messageId);
+      if (result.outcome === "next") useAppStore.getState().pushToast(t("queued_message_next"), "info");
+      return true;
     } catch (err) {
-      stream.untrackPendingEdit(messageId);
-      if (!operation.isCurrent()) return;
-      store.getState().setError(errMsg(err, t("queued_message_withdraw_failed")));
-    }
-  };
-
-  const resendQueuedMessage = async (
-    projectName: string | null,
-    messageId: string,
-    t: TFunction<"dashboard">,
-  ) => {
-    const operation = lifecycle.sessionOperation(projectName);
-    const { sessionId } = operation;
-    if (!projectName || !sessionId || !operation.isCurrent()) return;
-    try {
-      await API.resendQueuedMessage(projectName, sessionId, messageId);
-    } catch (err) {
-      if (!operation.isCurrent()) return;
-      store.getState().setError(errMsg(err, t("queued_message_resend_failed")));
-    }
-  };
-
-  const sendQueuedMessageNow = async (
-    projectName: string | null,
-    messageId: string,
-    t: TFunction<"dashboard">,
-  ) => {
-    const operation = lifecycle.sessionOperation(projectName);
-    const { sessionId } = operation;
-    if (!projectName || !sessionId || !operation.isCurrent()) return;
-    try {
-      const result = await API.sendQueuedMessageNow(projectName, sessionId, messageId);
-      if (!operation.isCurrent()) return;
-      if (result.outcome === "accepted") {
-        useAppStore.getState().pushToast(t("queued_message_already_accepted"), "info");
-      }
-    } catch (err) {
-      if (!operation.isCurrent()) return;
-      store.getState().setError(errMsg(err, t("queued_message_send_now_failed")));
+      if (operation.isCurrent()) store.getState().setError(errMsg(err, t("queued_message_update_failed")));
+      return false;
     }
   };
 
   const interrupt = async (projectName: string | null) => {
     const operation = lifecycle.sessionOperation(projectName);
     const { sessionId } = operation;
-    if (!projectName || !sessionId || !operation.isCurrent() || stream.getStatus() !== "running") return;
+    if (!projectName || !sessionId || !operation.isCurrent()) return;
+    // 重连时审批和提问可能先于运行状态到达，此时仍要能停止这一轮。
+    const { pendingApprovals, pendingQuestion } = store.getState();
+    if (stream.getStatus() !== "running" && !pendingApprovals.length && !pendingQuestion) return;
 
     store.getState().setInterrupting(true);
     try {
@@ -483,7 +456,7 @@ export function createAssistantSessionActions(deps: {
       state.switchingConfig ||
       state.sending ||
       state.sessionStatus === "running" ||
-      state.queuedMessages.length > 0 ||
+      hasActiveQueuedMessages(state) ||
       state.pendingQuestion !== null ||
       state.pendingApprovals.length > 0
     ) {
@@ -541,9 +514,7 @@ export function createAssistantSessionActions(deps: {
     branchFromSummary,
     answerQuestion,
     respondApproval,
-    withdrawQueuedMessage,
-    resendQueuedMessage,
-    sendQueuedMessageNow,
+    updateQueuedMessage,
     interrupt,
     updateSessionConfig,
   };

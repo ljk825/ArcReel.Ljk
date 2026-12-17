@@ -1,11 +1,8 @@
 import { episodeNumberFromTaskResource, stripScriptsPrefix } from "@/utils/tasks/task-target";
-import { useEffect, useState } from "react";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { API } from "@/api";
-import { errMsg } from "@/utils/async";
 import { parseItemIdEpisode } from "@/utils/episode-display";
-import { useAppStore } from "@/stores/app-store";
 import type { TaskItem, TaskProgress, TaskStats, TaskStatus } from "@/types";
 import { isTerminalStatus } from "@/types/generation/task";
 
@@ -13,21 +10,19 @@ const TASKS_PAGE_SIZE = 200;
 const LOOKUP_LIMIT = 200;
 const TASK_READ_TIMEOUT_MS = 10_000;
 
-export type ResourceKind =
-  | "character"
-  | "character_derivative"
-  | "voice_sample"
-  | "scene"
-  | "prop"
-  | "product"
-  | "storyboard"
-  | "video"
-  | "tts"
-  | "reference_video"
-  | "grid"
-  | "text_episode_script"
-  | "text_episode_plan"
-  | "text_script_plan";
+const RESOURCE_KINDS = [
+  "character", "character_derivative", "voice_sample", "scene", "prop", "product",
+  "storyboard", "video", "tts", "reference_video", "grid",
+  "text_episode_script", "text_episode_plan", "text_script_writing", "text_script_plan",
+] as const;
+
+export type ResourceKind = (typeof RESOURCE_KINDS)[number];
+
+const resourceKinds: ReadonlySet<string> = new Set(RESOURCE_KINDS);
+
+export function isResourceKind(value: string): value is ResourceKind {
+  return resourceKinds.has(value);
+}
 
 export type ImageEditResourceKind = Extract<
   ResourceKind,
@@ -39,7 +34,7 @@ export interface TasksRefreshScope {
 }
 
 export interface OptimisticHandle {
-  settle: (taskIds: string[]) => void;
+  settle: (taskIds: string[], receipt?: "conflict") => void;
   rollback: () => void;
 }
 
@@ -53,7 +48,7 @@ type Mark = {
   target: Target;
 } & (
   | { phase: "inflight" }
-  | { phase: "awaiting_server"; pendingIds: string[] }
+  | { phase: "awaiting_server"; pendingIds: string[]; conflict: boolean }
 );
 
 interface Lease {
@@ -69,13 +64,15 @@ interface TaskRows {
   activeTaskIds: Set<string>;
   activeTruncated: boolean;
   optimisticMarks: Map<number, Mark>;
+  /** 本次对账直接到达终态的提交，可能从未出现在活动表或最近页。 */
+  terminalSubmissions: string[];
   tracked: Map<string, Lease>;
 }
 
 function emptyRows(): TaskRows {
   return {
     progressById: new Map(), rowsById: new Map(), recentTaskIds: [], activeTaskIds: new Set(), activeTruncated: false,
-    optimisticMarks: new Map(), tracked: new Map(),
+    optimisticMarks: new Map(), terminalSubmissions: [], tracked: new Map(),
   };
 }
 
@@ -184,31 +181,6 @@ export function selectWorkflowEpisodeTaskSignal(
   return parts.join("|");
 }
 
-export function selectStatusBarTaskSignal(
-  s: TaskRows,
-  projectName: string,
-  targetEpisode: number | null,
-  yieldToPanel: boolean,
-): string {
-  if (yieldToPanel) return "";
-  const seen = new Set<string>();
-  const parts: string[] = [];
-  for (const task of [...selectRecentTasks(s), ...selectActiveTasks(s)]) {
-    if (task.project_name !== projectName || seen.has(task.task_id)) continue;
-    seen.add(task.task_id);
-    if (targetEpisode !== null) {
-      const kind = taskResourceKind(task);
-      if (kind !== "text_episode_plan" && !ASSET_TASK_KINDS.has(kind)) {
-        const taskEp = taskEpisodeNumber(task);
-        if (taskEp !== null && taskEp !== targetEpisode) continue;
-      }
-    }
-    parts.push(`${task.task_id}:${taskVisibilityPhase(task.status)}`);
-  }
-  parts.sort();
-  return parts.join("|");
-}
-
 function versionOrder(a: TaskItem, b: TaskItem): number {
   const millis = Date.parse(a.updated_at) - Date.parse(b.updated_at);
   if (millis) return millis;
@@ -243,7 +215,11 @@ function reconcile(s: TaskRows, landed: Set<string>, missing = new Set<string>()
     if (mark.phase === "inflight") continue;
     const pendingIds = mark.pendingIds.filter((id) => {
       const row = s.rowsById.get(id);
-      return !landed.has(id) && !missing.has(id) && !(row && isTerminalStatus(row.status));
+      if (row && isTerminalStatus(row.status)) {
+        if (!mark.conflict && row.project_name === mark.projectName) s.terminalSubmissions.push(id);
+        return false;
+      }
+      return !landed.has(id) && !missing.has(id);
     });
     if (!pendingIds.length) s.optimisticMarks.delete(key);
     else if (pendingIds.length !== mark.pendingIds.length) s.optimisticMarks.set(key, { ...mark, pendingIds });
@@ -255,7 +231,7 @@ function copyRows(s: TaskRows): TaskRows {
   return {
     progressById: new Map(s.progressById), rowsById: new Map(s.rowsById), activeTaskIds: new Set(s.activeTaskIds),
     recentTaskIds: s.recentTaskIds, activeTruncated: s.activeTruncated,
-    optimisticMarks: new Map(s.optimisticMarks), tracked: new Map(s.tracked),
+    optimisticMarks: new Map(s.optimisticMarks), terminalSubmissions: [], tracked: new Map(s.tracked),
   };
 }
 
@@ -269,16 +245,6 @@ function mergeRow(s: TaskRows, row: TaskItem) {
   s.rowsById.set(row.task_id, row);
   if (isTerminalStatus(row.status)) s.activeTaskIds.delete(row.task_id);
   return true;
-}
-
-function hasNewReferenceOutput(row: TaskItem, previous: TaskItem | undefined): boolean {
-  return (
-    (row.task_type === "reference_video" ||
-      row.task_type === "tts" ||
-      row.task_type === "text_episode_script") &&
-    row.status === "succeeded" &&
-    previous?.status !== "succeeded"
-  );
 }
 
 function acceptsProgress(s: TaskRows, progress: TaskProgress): boolean {
@@ -314,7 +280,6 @@ export const useTasksStore = create<TasksState>((set, get) => {
   let generation = 0;
   let revision = 0;
   let markSeq = 0;
-  let connectedOnce = false;
   let writeRevisions = new Map<string, number>();
   let snapshotEvents: Map<string, TaskProgress> | null = null;
   let flight: Promise<void> | null = null;
@@ -324,18 +289,14 @@ export const useTasksStore = create<TasksState>((set, get) => {
   function applyRows(items: TaskItem[], missing = new Set<string>()) {
     const next = copyRows(get());
     const landed = new Set<string>();
-    let invalidateReferenceUnits = false;
     for (const row of items) {
-      const previous = next.rowsById.get(row.task_id);
       if (!mergeRow(next, row)) continue;
       if (isActiveStatus(row.status)) next.activeTaskIds.add(row.task_id);
       writeRevisions.set(row.task_id, ++revision);
       landed.add(row.task_id);
-      invalidateReferenceUnits ||= hasNewReferenceOutput(row, previous);
     }
     for (const id of missing) next.activeTaskIds.delete(id);
     set(reconcile(next, landed, missing));
-    if (invalidateReferenceUnits) useAppStore.getState().invalidateReferenceVideoUnits();
   }
 
   async function lookupPending(projectName: string | null, seenRows: TaskItem[], epoch: number) {
@@ -411,12 +372,7 @@ export const useTasksStore = create<TasksState>((set, get) => {
       for (const progress of events.values()) {
         if (acceptsProgress(next, progress)) next.progressById.set(progress.task_id, progress);
       }
-      const invalidate = connectedOnce && selectRecentTasks(next).some((row) =>
-        hasNewReferenceOutput(row, prev.rowsById.get(row.task_id)),
-      );
-      connectedOnce = true;
       set({ ...next, stats: stats.stats, connected: true });
-      if (invalidate) useAppStore.getState().invalidateReferenceVideoUnits();
       observedActive = active.items;
     } catch {
       controller.abort();
@@ -445,10 +401,10 @@ export const useTasksStore = create<TasksState>((set, get) => {
     const key = ++markSeq;
     const mark: Mark = { projectName, taskType, target, phase: "inflight" };
     set({ optimisticMarks: new Map(get().optimisticMarks).set(key, mark) });
-    function settle(ids: string[]) {
+    function settle(ids: string[], receipt?: "conflict") {
       if (get().optimisticMarks.get(key) !== mark) return;
       const next = copyRows(get());
-      next.optimisticMarks.set(key, { ...mark, phase: "awaiting_server", pendingIds: [...new Set(ids)] });
+      next.optimisticMarks.set(key, { ...mark, phase: "awaiting_server", pendingIds: [...new Set(ids)], conflict: receipt === "conflict" });
       const landed = next.activeTruncated ? new Set<string>() : next.activeTaskIds;
       for (const id of ids) if (landed.has(id)) writeRevisions.set(id, ++revision);
       set(reconcile(next, landed));
@@ -462,7 +418,6 @@ export const useTasksStore = create<TasksState>((set, get) => {
       if (scope && get().refreshScope?.projectName === scope.projectName) return;
       generation++;
       snapshotEvents = null;
-      connectedOnce = false;
       waiters.forEach((resolve) => resolve());
       waiters = [];
       flight = null;
@@ -541,7 +496,7 @@ export function isOccupyingStatus(status: TaskStatus): boolean {
   return status === "queued" || status === "running";
 }
 
-export const SCRIPT_PLAN_TASK_TYPES: ReadonlySet<string> = new Set([
+const SCRIPT_PLAN_TASK_TYPES: ReadonlySet<string> = new Set([
   "text_drama_script_plan",
   "text_narration_script_plan",
   "text_reference_script_plan",
@@ -550,12 +505,12 @@ export const SCRIPT_PLAN_TASK_TYPES: ReadonlySet<string> = new Set([
 export function taskResourceKind(task: TaskItem): ResourceKind | "" {
   if (task.task_type === "image_edit") {
     const kind = task.resource_type ?? task.payload.resource_type;
-    return typeof kind === "string" ? kind as ResourceKind : "";
+    return typeof kind === "string" && isResourceKind(kind) ? kind : "";
   }
   if (SCRIPT_PLAN_TASK_TYPES.has(task.task_type)) {
     return "text_script_plan";
   }
-  return task.task_type as ResourceKind;
+  return isResourceKind(task.task_type) ? task.task_type : "";
 }
 
 export function selectLatestTaskByResource(
@@ -609,23 +564,6 @@ export function isScriptFileBusy(
   return selectHasActiveTaskForScriptFile(useTasksStore.getState(), taskType, scriptFile, projectName);
 }
 
-export function useHasActiveTaskForScriptFile(
-  taskType: string,
-  scriptFile: string | undefined | null,
-  projectName: string | undefined | null,
-): boolean {
-  return useTasksStore((s) =>
-    scriptFile && projectName
-      ? selectHasActiveTaskForScriptFile(
-          s,
-          taskType,
-          scriptFile,
-          projectName,
-        )
-      : false,
-  );
-}
-
 const EMPTY_ACTIVE_IDS: Set<string> = new Set();
 
 export function useActiveResourceIds(
@@ -648,30 +586,6 @@ export function useLatestTasksByResource(
   return useTasksStore(
     useShallow((s) => selectLatestTaskByResource([...selectRecentTasks(s), ...selectActiveTasks(s)], { projectName, taskType })),
   );
-}
-
-export function useLatestEpisodeAuthoringTask(projectName: string, resourceId: string, enabled: boolean) {
-  const recent = useLatestTasksByResource(projectName, "text_episode_script").get(resourceId);
-  const fullPage = useTasksStore((s) => s.recentTaskIds.length >= TASKS_PAGE_SIZE);
-  const connected = useTasksStore((s) => s.connected);
-  const [archived, setArchived] = useState<TaskItem>();
-  if (recent && archived) {
-    setArchived(undefined);
-  }
-  useEffect(() => {
-    if (!enabled || !connected || recent || !fullPage) return;
-    const controller = new AbortController();
-    void API.listTasks(
-      { projectName, resourceId, taskType: "text_episode_script", pageSize: 1 },
-      { signal: controller.signal },
-    ).then(({ items }) => {
-      if (!controller.signal.aborted) setArchived(items[0]);
-    }).catch((err: unknown) => {
-      if (!controller.signal.aborted) useAppStore.getState().pushToast(errMsg(err), "error");
-    });
-    return () => controller.abort();
-  }, [enabled, connected, fullPage, recent, projectName, resourceId]);
-  return recent ?? (fullPage && archived?.project_name === projectName && archived.resource_id === resourceId ? archived : undefined);
 }
 
 export function useTaskRowsByIds(taskIds: readonly string[]): Map<string, TaskItem> {
