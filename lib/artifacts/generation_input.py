@@ -366,12 +366,22 @@ def storyboard_image_input(
 
     for name in _reference_names(item, "products_in_shot"):
         assembly.add_product(catalog, name)
-    for asset_type, field in (("character", char_field), ("scene", scene_field), ("prop", prop_field)):
+    # 分镜图的画布由 Qwen-Edit 的第一张参考图决定（见流程契约 4-18）。默认保持
+    # 角色→场景→道具；需要固定 1312×736 的故事板项目可显式设 ``scene_first``，
+    # 先放场景参考，让画布走 16:9 场景资产，再由下游 C6 精确归一化到 1312×736。
+    asset_fields = (("character", char_field), ("scene", scene_field), ("prop", prop_field))
+    if project.get("storyboard_reference_order") == "scene_first":
+        asset_fields = (("scene", scene_field), ("character", char_field), ("prop", prop_field))
+    for asset_type, field in asset_fields:
         for name in _reference_names(item, field):
             assembly.add_sheet(catalog, asset_type, name)
 
     if index > 0 and not item.get("segment_break"):
         assembly.add_previous_storyboard(items[index - 1], id_field=id_field, episode=episode)
+    # 图像模型的参考槽位是硬上限（当前 Qwen-Edit 为 3）。项目可声明
+    # ``storyboard_reference_limit``，装配层按“商品→场景→角色→道具→上一分镜”
+    # 的优先级保留最关键参考，避免整镜因剧本列了次要群演/陈设而直接拒绝。
+    assembly.limit_references(project.get("storyboard_reference_limit"))
 
     return StoryboardImageInput(
         semantics=StoryboardImageSemantics(
@@ -696,6 +706,24 @@ class _Assembly:
             return
         self._seen_paths.add(reference.artifact_path)
         self.references.append(reference)
+
+    def limit_references(self, limit: object) -> None:
+        """按模型参考槽位裁剪：商品→场景→角色→道具→上一分镜。"""
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
+            return
+        if len(self.references) <= limit:
+            return
+        priority = {"product": 0, "scene": 1, "character": 2, "prop": 3}
+
+        def rank(reference: AssembledReference) -> int:
+            visual = reference.visual
+            if visual.role == PREVIOUS_STORYBOARD_ROLE:
+                return 4
+            return priority.get(visual.logical_type or "", 5)
+
+        ordered = sorted(range(len(self.references)), key=lambda i: (rank(self.references[i]), i))
+        keep = set(ordered[:limit])
+        self.references = [ref for i, ref in enumerate(self.references) if i in keep]
 
     def _available(self, key: ArtifactKey, declared_path: str) -> tuple[ObservedFile, ArtifactInputClaim] | None:
         """「可用」的唯一判定：清单登记在该路径且文件在场；成立时同时产出候选 claim。"""

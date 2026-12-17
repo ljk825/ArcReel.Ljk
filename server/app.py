@@ -13,7 +13,7 @@ SelectorEventLoop，它不支持子进程，内置 Agent 无法拉起 Claude Cod
     uv run uvicorn server.app:app --port 1241
 
 也可以 ``uv run python -m server.app``：监听地址取 LISTEN_HOST / LISTEN_PORT，
-Windows 上自动不开 reload，其他平台开启 reload 并只监视 server 与 lib。
+Windows 上自动不开 reload，其他平台开启 reload 并只监视 server 与 lib。2
 """
 
 import sys

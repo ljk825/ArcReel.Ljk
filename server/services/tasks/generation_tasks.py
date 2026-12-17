@@ -1525,6 +1525,48 @@ async def finalize_video_task(
     )
 
 
+def _asset_provider_override(
+    project: Mapping[str, Any],
+    kind: str,
+    resource_id: str,
+    *,
+    has_references: bool,
+) -> tuple[str, str] | None:
+    """按资产身份选择 LoRA/自定义 provider。
+
+    ``project.json`` 可选字段 ``asset_provider_map``：
+      "character/纣王": "custom-19/l40s-qwen-t2i-m0-004"
+      "scene/女娲宫": {"provider": "custom-19", "model": "...", "allow_references": true}
+    默认只用于无参考图的 t2i；t2i-only LoRA 端点不能被 i2i 误用。
+    """
+    mapping = project.get("asset_provider_map")
+    if not isinstance(mapping, Mapping):
+        return None
+    value = mapping.get(f"{kind}/{resource_id}")
+    if value is None:
+        value = mapping.get(resource_id)
+    if isinstance(value, str) and "/" in value:
+        provider, model = value.split("/", 1)
+        allow_references = False
+        asset_types: Sequence[Any] = ()
+    elif isinstance(value, Mapping):
+        provider = str(value.get("provider") or "")
+        model = str(value.get("model") or "")
+        if not provider and "/" in str(value.get("provider_model") or ""):
+            provider, model = str(value["provider_model"]).split("/", 1)
+        allow_references = bool(value.get("allow_references"))
+        asset_types = value.get("asset_types") or ()
+    else:
+        return None
+    if not provider.strip() or not model.strip():
+        return None
+    if asset_types and kind not in asset_types:
+        return None
+    if has_references and not allow_references:
+        return None
+    return provider.strip(), model.strip()
+
+
 async def execute_asset_sheet_task(
     kind: str,
     project_name: str,
@@ -1551,9 +1593,16 @@ async def execute_asset_sheet_task(
         return _project, _project_path, _generation_input
 
     project, project_path, generation_input = await asyncio.to_thread(_load)
-    # 场景资产可单独走建筑/材质 LoRA endpoint；角色/道具仍走项目通用 t2i。
-    # 只在无参考图的 t2i 场景生效，避免 i2i 通道被错配到 t2i-only LoRA 端点。
-    if kind == "scene" and not generation_input.references:
+    asset_override = _asset_provider_override(
+        project, kind, resource_id, has_references=bool(generation_input.references)
+    )
+    if asset_override:
+        provider_id, model_id = asset_override
+        payload = {**payload, "image_provider": provider_id, "image_model": model_id}
+        logger.info("asset provider override: %s/%s -> %s/%s", kind, resource_id, provider_id, model_id)
+    elif kind == "scene" and not generation_input.references:
+        # 场景资产可单独走建筑/材质 LoRA endpoint；角色/道具仍走项目通用 t2i。
+        # 只在无参考图的 t2i 场景生效，避免 i2i 通道被错配到 t2i-only LoRA 端点。
         scene_provider = project.get("image_provider_t2i_scene")
         if isinstance(scene_provider, str) and "/" in scene_provider:
             provider_id, model_id = scene_provider.split("/", 1)
