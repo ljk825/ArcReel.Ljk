@@ -35,6 +35,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   FakeSseStream.reset();
 });
 
@@ -47,18 +48,31 @@ async function openWorkbench(path: string) {
 }
 
 it("导入原文解释改编方式，按字符计数并保护未提交的稿件", async () => {
+  vi.spyOn(CSS, "supports").mockReturnValue(false);
   vi.spyOn(episodesApi, "getWholeSource").mockResolvedValue(null);
   await openWorkbench("live/source");
-  const draft = await screen.findByRole("textbox", { name: "导入原文" });
+  const draft = await screen.findByRole("textbox", { name: "导入" });
   const stage = within(screen.getByTestId("studio-stage"));
-  expect(stage.getByText("首次导入时，AI 会根据原文生成故事设定 · 价格未知")).toBeVisible();
+  const start = stage.getByRole("button", { name: "直接新建第 1 集" });
+  expect(stage.getByRole("heading", { name: "导入小说或剧本" })).toBeVisible();
+  expect(stage.getByRole("list", { name: "创作流程" })).toHaveTextContent("导入分集脚本分镜剪辑");
+  expect(stage.getByRole("heading", { name: "从第 1 集开始" })).toBeVisible();
+  expect(stage.getByText("自动分析")).toBeVisible();
+  expect(stage.queryByRole("button", { name: "编辑" })).not.toBeInTheDocument();
+  expect(stage.queryByText(/价格未知/)).not.toBeInTheDocument();
+  expect(start).toBeEnabled();
+  expect(stage.getByText("首次导入会自动生成故事设定")).toBeVisible();
   expect(stage.getByText(/由 AI 改编为脚本/)).toBeVisible();
   fireEvent.click(stage.getByRole("button", { name: "剧本" }));
   expect(stage.getByText(/台词与画外音逐字保留/)).toBeVisible();
   const pick = stage.getByRole("button", { name: "选择文件" });
-  const submit = stage.getByRole("button", { name: "导入原文" });
+  const submit = stage.getByRole("button", { name: "导入" });
   fireEvent.change(draft, { target: { value: "🌧雨落。" } });
   expect(stage.getByText("4 字")).toBeVisible();
+  fireEvent.click(stage.getByRole("button", { name: "展开输入框" }));
+  fireEvent.click(stage.getByRole("button", { name: "收起输入框" }));
+  expect(draft).not.toHaveAttribute("style", expect.stringContaining("height:"));
+  expect(draft).toHaveValue("🌧雨落。");
   expect(pick).toBeDisabled();
   expect(submit).toBeEnabled();
   fireEvent.click(stage.getByRole("button", { name: "清空" }));
@@ -163,7 +177,9 @@ it("斜杠连续开合时只保留当前形变，收起时焦点立即回到新�
 });
 
 it("减弱动态时立即开合面板，不挂载形变层", async () => {
-  localStorage.setItem("arcreel_reduce_motion", "reduce");
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query.includes("prefers-reduced-motion"), addEventListener: vi.fn(), removeEventListener: vi.fn(),
+  }));
   await openWorkbench("live/assets");
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(18, 400, 36, 36));
   fireEvent.click(screen.getByTestId("studio-session-new"));
