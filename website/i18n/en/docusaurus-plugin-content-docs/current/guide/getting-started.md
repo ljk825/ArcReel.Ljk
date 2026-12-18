@@ -41,15 +41,17 @@ The default workflow uses remote model APIs and normally does not require a loca
 
 ArcReel 1.0.0 manages all HTTP API keys under **Unified Providers**, with separate **Direct Agent Connections** for personal subscriptions and local ACP tools.
 
-Open **Global settings** from the project lobby. Inside a project, click the account at the bottom of the sidebar and choose **Global settings**. Under General you can change the language, configure storage, check sign-in status, download diagnostics, and recover deleted projects. Open Appearance to adjust the theme, transparency, and motion.
+Open **Global settings** from the project lobby. In a project, click the account at the bottom of the sidebar and choose **Global settings**. Under **General**, change the language, check sign-in status or select the Light, Dark or System theme preview. Transparency and motion follow your system accessibility preferences.
+
+Use **Storage & Trash** to restore deleted projects, configure media storage or download diagnostics. Choose generation defaults under **Providers & Models → Default models**.
 
 #### Unified Provider Credentials {#media-and-text-credentials}
 
-Configure built-in or custom provider keys under Settings → Providers to drive text, image, video, narration audio (TTS), and ArcReel Agent from one place. See [Provider and Model Configuration](./providers.md#capability-matrix) for how built-in vendors and connection profiles are organized, and check Settings → Providers for the models available in this version.
+Configure built-in or custom provider keys under Settings → Providers & Models to drive text, image, video, narration audio (TTS), and ArcReel Agent from one place. See [Provider and Model Configuration](./providers.md#capability-matrix) for how built-in vendors and connection profiles are organized, and check Settings → Providers & Models for the models available in this version.
 
 #### Direct Agent Connections (Optional) {#assistant-credentials}
 
-If you prefer to drive ArcReel Agent with an official Claude Code, Codex, or Antigravity subscription OAuth account or a custom local ACP command, configure a direct connection under Settings → Agent without entering an API key. See [Agent Engines, MCP, and Memory](./agent-engines.md).
+If you prefer to drive ArcReel Agent with an official Claude Code, Codex, or Antigravity subscription OAuth account or a custom local ACP command, configure a direct connection under Settings → Agent without entering an API key. See [Harnesses, MCP, and Memory](./agent-engines.md).
 
 ## 2. Deploy ArcReel {#deploy-arcreel}
 
@@ -117,11 +119,11 @@ Then open **Settings**.
 
 ### 3.1 Configure Unified Providers and Default Models {#configure-media-providers}
 
-Add keys under Settings → Providers (different plans from the same vendor, such as Pay-as-you-go and Plan / Subscription, can be configured independently with their own billing mode), enable the text, image, video, or audio models you need, and choose global defaults under Settings → Providers → Default models. Before creating the project, check that the video model supports your [generation route](./workflows.md#video-production-routes). Enabled text models on supported API protocols with an available engine driver become available to ArcReel Agent automatically (excluding service-account channels such as Vertex AI); see [Configuration Layers](./providers.md#configuration-layers) for global and project precedence. The default Docker image does not bundle Claude Code, Codex, or Pi CLIs; if you plan to run ArcReel Agent with a provider text model, first confirm the matching agent CLI is installed and ready in Section 3.2.
+Add keys under Settings → Providers & Models (different plans from the same vendor, such as Pay-as-you-go and Plan / Subscription, can be configured independently with their own billing mode), enable the text, image, video, or audio models you need, and choose global defaults under Settings → Providers & Models → Default models. Before creating the project, check that the video model supports your [generation route](./workflows.md#video-production-routes). Enabled text models on supported API protocols with an available Harness driver become available to ArcReel Agent automatically (excluding service-account channels such as Vertex AI); see [Configuration Layers](./providers.md#configuration-layers) for global and project precedence. The default Docker image does not bundle Claude Code, Codex, or Pi CLIs; if you plan to run ArcReel Agent with a provider text model, first confirm the matching agent CLI is installed and ready in Section 3.2.
 
 ### 3.2 Confirm Agent CLI Readiness and Optional Direct Connections {#configure-assistant}
 
-Under **Settings → Agent**, click **New Agent**, choose an engine and select a connection method. You can [install managed versions](./agent-engines.md#cli-lifecycle) of Claude Code, Codex, Pi and Antigravity here. Provider models use existing credentials. Subscriptions require sign-in, and custom local ACP uses your own command. Then choose a default model, reasoning effort and permissions for new sessions.
+Under **Settings → Agent → My Agents**, click **Add Agent**. Choose provider models, a subscription account (OAuth) or a local ACP program. Set the default model, reasoning effort and permissions for new sessions. Open **Agent → Harness** to [install managed versions](./agent-engines.md#cli-lifecycle).
 
 ### 3.3 Configure Concurrency and Cost {#configure-concurrency-and-cost}
 
@@ -171,7 +173,9 @@ You can adjust the visual style, models, and voiceover in project settings. If s
 
 Open an Agent session from the project sidebar. Send a short message and check that the Agent responds.
 
-**Project assets** in the sidebar is shared across episodes. You can add characters and scenes before creating an episode. Narration and drama projects also have **Source & episodes**, where you can import the full text. Use **Project Overview** on the right to edit story settings, track episode progress and see imported files. When space is tight, select **Open project overview** in the top bar. Select **+** (**New episode**) beside **Episodes** in the sidebar to open a new episode. Use the menu on a sidebar episode to rename, move or delete it. Review the impact list before confirming deletion.
+**Project assets** in the sidebar is shared across episodes. You can add characters and scenes before creating an episode. Narration and drama projects also have **Source & episodes**, where you can import the full text. If the project has no source files or episodes, import a novel or screenplay or select **Start Episode 1 directly**. The first import automatically analyzes the story setting. To provide your own details first, select **Fill in manually** and save. Importing preserves your saved details.
+
+After you import a file or create an episode, use **Story setting & episodes** on the right to edit the story setting, track episode progress and see imported files. When space is tight, select **Open story setting & episodes** in the top bar. Select **+** (**New episode**) beside **Episodes** in the sidebar to open a new episode. Use the menu on a sidebar episode to rename, move or delete it. Review the impact list before confirming deletion.
 
 Inside an episode, the top bar switches between **Script**, **Storyboard** and **Edit**.
 
@@ -185,7 +189,7 @@ Tell the Agent the aspect ratio, audience, and target duration. In Narration or 
 
 ### 5.2 Episodes and Script {#episodes-and-script}
 
-For a long work, open **Source & episodes** and import the book. Click where you want an episode to end, check the marker and character count, then choose **Create episode N up to here**. You can also select **Split with AI** and review the scope and cost before confirming. Both options append episodes. Select **Import source** to add chapters after any text still waiting to be split. Editing, moving or deleting an episode leaves the split position unchanged. Writing and splitting work without a video model.
+For a long work, open **Source & episodes** and import the book. Click where you want an episode to end, check the marker and character count, then choose **Create episode N up to here**. You can also select **Split with AI** and review the scope and cost before confirming. Both options append episodes. Select **Import** to add chapters after any text still waiting to be split. Editing, moving or deleting an episode leaves the split position unchanged. Writing and splitting work without a video model.
 
 In **Compare**, select the paragraph number on a shot card to find its source passage. If the excerpt is missing, the shot shows **Not linked yet**. Use a selection to create a shot or append it to your Agent draft for review before sending.
 
@@ -269,6 +273,8 @@ Each combination of **Final cut** options is saved separately.
 - **Burn in subtitles**: checked by default. Subtitles are drawn into the video frames and cannot be turned off during playback; the font is the bundled Source Han Sans. When subtitles contain characters this font lacks, the issue list names those characters.
 
 For background music, open **Audio** in the media bin, click the upload button next to **Music**, and upload MP3, WAV, or M4A audio (up to 100 MB). ArcReel measures the loudness once during upload and brings every BGM to the same loudness level; near-silent audio cannot be uploaded. BGM belongs to the whole project, so edit timelines in every episode can use it. Click the play button to audition a track, then click **+** beside its name to place it at the playhead. Drag it on the music track to move it, or drag its edges to trim it. Adjust its start, in and out points, volume, and fades in the inspector, or delete the placement. You can also ask the Agent to place BGM; when the BGM is shorter than the timeline, the Agent places another section after it. Only one BGM plays at a time; any part past the end of the edit timeline is cut off with a 1-second fade-out at the cut. Both the final cut and the Jianying draft mix in the BGM. Uploaded BGM files cannot be deleted from the page yet.
+
+Waveforms on the narration and music tracks show audio peaks for the active portion of each clip. They update when you trim music or zoom the timeline. A thin line appears while audio loads or if the browser cannot decode it.
 
 Before exporting, check the following items.
 

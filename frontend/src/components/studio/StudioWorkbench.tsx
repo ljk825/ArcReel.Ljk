@@ -3,7 +3,7 @@ import { Redirect, useLocation, useRouter } from "wouter";
 import { useHistoryState } from "wouter/use-browser-location";
 import { useConfirmLeave } from "@/components/shared/edit-unit/LeaveGuard";
 import { useTaskFailureNotifications } from "@/hooks/useTaskFailureNotifications";
-import { NotFoundPage } from "@/components/pages/NotFoundPage";
+import { NotFoundPage } from "@/components/studio/auth/NotFoundPage";
 import { useProjectEventsSSE } from "@/hooks/useProjectEventsSSE";
 import { useTaskRefresh } from "@/hooks/useTaskRefresh";
 import { useWorkspaceProjection } from "@/hooks/useWorkspaceProjection";
@@ -153,7 +153,7 @@ function StudioProject({
   const dismissReturn = useStudioStore((s) => s.clearReturnPoints);
 
   const inspectorDrawerOpen = useStudioStore((s) => s.inspectorDrawerOpen);
-  const layout = useStudioLayout(location, projectData?.aspect_ratio, inspectorDrawerOpen);
+  const layout = useStudioLayout(location, projectData, inspectorDrawerOpen);
 
   // 新选择自动打开窄屏抽屉，手动关闭时保留选择与草稿。
   const assetId = location.view === "assets" && location.selection?.kind === "asset"

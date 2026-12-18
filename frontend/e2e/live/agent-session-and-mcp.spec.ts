@@ -53,23 +53,22 @@ test("agent session runs real loopback Session MCP tool call, supports SSE Last-
   });
 
   // 1. Register and activate a direct Claude Code connection backed by the loopback FakeEngineDriver.
-  const connection = await post<{ id: number; is_active: boolean }>(request, `${API}/agent/connections`, {
+  const connection = await post<{ id: number; is_default: boolean }>(request, `${API}/agent/agents`, {
     display_name: "Live E2E Claude Connection",
-    auth_mode: "oauth",
+    source_kind: "oauth",
     engine_kind: "claude_code",
     account_ref: "acct-live-e2e",
     account_label: "live-e2e@example.com",
-    activate: true,
+    is_default: true,
   });
-  expect(connection.is_active).toBe(true);
+  expect(connection.is_default).toBe(true);
 
   // 2. Send a turn that triggers a real JSON-RPC call into the bound Session MCP loopback server.
   const filename = "session-mcp-note.md";
   const memoryBody = "# Session MCP\nCreated inside a real embedded agent turn.";
   const sent = await post<{ session_id: string }>(request, `${API}/projects/${projectName}/assistant/sessions/send`, {
     content: `MCP_WRITE_MEMORY:${filename}|${memoryBody}`,
-    source_kind: "direct",
-    connection_id: connection.id,
+    agent_id: connection.id,
   });
   expect(sent.session_id).toBeTruthy();
 
@@ -158,7 +157,8 @@ test("remote /mcp rejects anonymous calls, accepts UI-minted API key, writes pro
 
   // 2. Mint an API key via the real Access Tokens settings UI.
   await page.goto("/app/settings?section=access-tokens");
-  await page.getByRole("button", { name: "创建访问令牌" }).click();
+  await expect(page.getByRole("heading", { name: "复制提示词发给外部 Agent" })).toBeVisible();
+  await page.getByRole("region", { name: "访问令牌" }).getByRole("button", { name: "创建访问令牌" }).click();
   const createDialog = page.getByRole("dialog", { name: "创建访问令牌" });
   await createDialog.getByRole("textbox", { name: "名称" }).fill("Live MCP Client");
   await createDialog.getByRole("button", { name: "创建" }).click();
