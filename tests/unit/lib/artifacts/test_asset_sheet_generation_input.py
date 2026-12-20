@@ -135,7 +135,7 @@ class TestAssetSheetReferences:
         assert not result.gaps, result
         assert _references(result) == expected
         assert all(ref.claim is None for ref in result.references)
-        assert result.canvas_ratio == "16:9"
+        assert result.canvas_ratio == "native"
 
 
 _ASSET_GAP_CASES: list[tuple[str, Callable[[_Fixture], object], str, str, list[InputGap]]] = [

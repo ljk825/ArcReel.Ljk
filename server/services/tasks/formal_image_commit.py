@@ -548,7 +548,7 @@ async def run_asset_sheet_image_task(
             resource_id=resource_id,
             artifact_path=sheet_path,
             prompt=frozen.prompt,
-            aspect_ratio=get_aspect_ratio(project, bucket_key),
+            aspect_ratio=str(getattr(frozen, "canvas_ratio", "") or get_aspect_ratio(project, bucket_key)),
             request_basis=frozen.basis.digest,
             build_commit_callback=_build_commit,
             version_metadata=({"seed": int(payload.get("seed"))} if payload.get("seed") not in (None, "") else {}),

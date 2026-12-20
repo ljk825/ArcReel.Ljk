@@ -74,6 +74,7 @@ DERIVATIVE_DESCRIPTION_REQUIRED_CODE = "derivative_description_required"
 DERIVATIVE_OWNER_SHEET_MISSING_CODE = "derivative_owner_sheet_missing"
 
 ASSET_SHEET_CANVAS_RATIO = "16:9"
+ASSET_NATIVE_CANVAS_RATIO = "native"
 ASSET_SHEET_CANVAS_RATIO_BY_TYPE = {
     "character": "16:9",
     "scene": "16:9",
@@ -240,7 +241,7 @@ class FrozenGenerationInput:
     作为上下文管理器使用，退出时清理任务私有的参考图快照。
     """
 
-    __slots__ = ("basis", "claims", "prompt", "references", "warnings")
+    __slots__ = ("basis", "canvas_ratio", "claims", "prompt", "references", "warnings")
 
     def __init__(
         self,
@@ -250,12 +251,14 @@ class FrozenGenerationInput:
         basis: ArtifactBasis,
         claims: tuple[ArtifactInputClaim, ...],
         warnings: tuple[dict[str, Any], ...],
+        canvas_ratio: str = ASSET_SHEET_CANVAS_RATIO,
     ) -> None:
         self.prompt = prompt
         self.references = references
         self.basis = basis
         self.claims = claims
         self.warnings = warnings
+        self.canvas_ratio = canvas_ratio
 
     def __enter__(self) -> FrozenGenerationInput:
         return self
@@ -568,12 +571,14 @@ def _apply_scene_guard(prompt: str, name: str) -> str:
 
 
 def _asset_sheet_canvas_ratio(asset: Mapping[str, Any], asset_type: str) -> str:
-    """资产图按内容选画布：角色/道具三视图与场景均使用 16:9 横版；条目可显式覆盖。"""
+    """资产图默认不限制画布比例/像素，保留 workflow 原生尺寸；条目可显式配置 aspect_ratio。"""
 
     explicit = asset.get("aspect_ratio")
     if isinstance(explicit, str) and explicit.strip():
         return explicit.strip()
-    return ASSET_SHEET_CANVAS_RATIO_BY_TYPE.get(asset_type, ASSET_SHEET_CANVAS_RATIO)
+    if asset_type in ASSET_SHEET_CANVAS_RATIO_BY_TYPE:
+        return ASSET_NATIVE_CANVAS_RATIO
+    return ASSET_SHEET_CANVAS_RATIO
 
 
 def asset_sheet_input(
@@ -1059,6 +1064,7 @@ def _freeze(
         basis=basis,
         claims=claims,
         warnings=(),
+        canvas_ratio=canvas_ratio,
     )
 
 
@@ -1066,6 +1072,7 @@ __all__ = [
     "ASSET_DESCRIPTION_REQUIRED_CODE",
     "ASSET_REFERENCE_MISSING_CODE",
     "ASSET_SHEET_CANVAS_RATIO",
+    "ASSET_NATIVE_CANVAS_RATIO",
     "DERIVATIVE_DESCRIPTION_REQUIRED_CODE",
     "DERIVATIVE_OWNER_SHEET_MISSING_CODE",
     "ORIGINAL_MISSING_CODE",

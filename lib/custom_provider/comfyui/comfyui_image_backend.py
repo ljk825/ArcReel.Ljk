@@ -56,6 +56,7 @@ class ComfyuiImageBackend(UrlImageInputMixin):
     """
 
     URL_IMAGE_SLOTS: ClassVar[frozenset[str]] = frozenset()
+    supports_native_aspect_ratio: ClassVar[bool] = True
 
     def __init__(
         self,

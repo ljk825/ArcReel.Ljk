@@ -112,11 +112,13 @@ def build_workflow(
     media = media or MediaInputs()
     audio_dropped = apply_reference_audio(workflow, bindings, media.reference_audio_files)
     dropped = audio_dropped + _apply_media(workflow, bindings, media, load_inference_rules(media_type))
-    for target in _targets(bindings.get("aspect_ratio")):
-        value = target["values"].get(aspect_ratio)
-        if value is None:
-            raise ComfyuiError("comfyui_aspect_ratio_unmapped", aspect_ratio=aspect_ratio, node=target["node"])
-        _write_one(workflow, target, value)
+    native_size = str(aspect_ratio or "").strip().lower() in ("native", "auto", "")
+    if not native_size:
+        for target in _targets(bindings.get("aspect_ratio")):
+            value = target["values"].get(aspect_ratio)
+            if value is None:
+                raise ComfyuiError("comfyui_aspect_ratio_unmapped", aspect_ratio=aspect_ratio, node=target["node"])
+            _write_one(workflow, target, value)
 
     body, avoid_text = split_avoid_lines(prompt)
     _write_all(workflow, _targets(bindings.get("prompt")), body)
@@ -217,6 +219,26 @@ def _write_size(
         return None, None
     width_targets = _targets(bindings.get("width"))
     height_targets = _targets(bindings.get("height"))
+    ratio_text = str(aspect_ratio or "").strip()
+    if ratio_text.lower() in ("native", "auto", ""):
+        if not (resolution and str(resolution).strip()):
+            # Keep the workflow's literal width/height untouched (model native size).
+            return None, None
+        # Explicit resolution tier requested while canvas is native: preserve workflow native ratio.
+        widths = [
+            value for target in width_targets
+            if (value := _int_literal(workflow, target)) is not None and value > 0
+        ]
+        heights = [
+            value for target in height_targets
+            if (value := _int_literal(workflow, target)) is not None and value > 0
+        ]
+        if widths and heights:
+            w_lit, h_lit = widths[0], heights[0]
+            g = math.gcd(w_lit, h_lit)
+            ratio_text = f"{w_lit // g}:{h_lit // g}"
+        else:
+            ratio_text = "1:1"
 
     round_to = math.lcm(*[step_of(target) for target in (*width_targets, *height_targets)])
     tier_map = IMAGE_TIER_SHORT_EDGE if media == "image" else VIDEO_TIER_SHORT_EDGE
@@ -225,7 +247,7 @@ def _write_size(
     else:
         short_edge = _literal_short_edge(workflow, width_targets, height_targets)
 
-    width, height = aspect_size(aspect_ratio, short_edge, round_to=round_to)
+    width, height = aspect_size(ratio_text, short_edge, round_to=round_to)
     written_width = _write_stepped(workflow, width_targets, width)
     written_height = _write_stepped(workflow, height_targets, height)
     return written_width, written_height

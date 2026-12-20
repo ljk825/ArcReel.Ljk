@@ -850,7 +850,12 @@ class MediaGenerator:
 
         if formal_output and commit_formal_output is None:
             raise ValueError("formal image output requires an artifact commit callback")
-        request_metadata: dict[str, Any] = {"aspect_ratio": aspect_ratio, **version_metadata}
+        effective_aspect_ratio = str(aspect_ratio or "9:16")
+        if effective_aspect_ratio.strip().lower() in ("native", "auto", "") and not getattr(
+            self._image_backend, "supports_native_aspect_ratio", False
+        ):
+            effective_aspect_ratio = "1:1"
+        request_metadata: dict[str, Any] = {"aspect_ratio": effective_aspect_ratio, **version_metadata}
         if seed is not None:
             request_metadata["seed"] = int(seed)
         output_path, staged_output_path, backend_output_path = await run_sync_transaction(
@@ -932,7 +937,7 @@ class MediaGenerator:
                             prompt=prompt,
                             output_path=backend_output_path,
                             reference_images=[ReferenceImage(path=str(c.path)) for c in compressed],
-                            aspect_ratio=aspect_ratio,
+                            aspect_ratio=effective_aspect_ratio,
                             image_size=image_size,
                             quality=quality,
                             seed=int(seed) if seed is not None else None,
