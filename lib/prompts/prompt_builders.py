@@ -29,6 +29,7 @@ def _asset_prompt(asset_type: str, name: str, description: str, style: str = "",
         or "【标准道具多视角设定图】" in str(description or "")
         or "【标准角色三视图】" in str(description or "")
         or "【标准道具三视图】" in str(description or "")
+        or "【场景域硬性要求：" in str(description or "")
     )
     normalized_style = normalize_style_value(style)
     normalized_description = normalize_style_value(style_description)
