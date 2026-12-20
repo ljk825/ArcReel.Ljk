@@ -11,6 +11,7 @@
 
 import asyncio
 import logging
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
@@ -113,6 +114,20 @@ class GenerateVideoRequest(BaseModel):
     script_file: str
     duration_seconds: int | None = Field(default=None, gt=0)
     seed: int | None = None
+
+
+class AssetSheetGenerateRequest(BaseModel):
+    """Optional per-request overrides for asset-sheet generation.
+
+    All fields are optional: omitting the body keeps the stored project description
+    and the default backend behavior.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str | None = None
+    seed: int | None = None
+    reference_images: list[str] | None = None
 
 
 class GenerateTtsRequest(BaseModel):
@@ -657,6 +672,44 @@ async def _check_asset_limit(
         raise BadRequestError(exc.code, **exc.params).with_diagnostic({"code": exc.code, "params": exc.params}) from exc
 
 
+def _asset_override_payload(
+    project_name: str,
+    body: AssetSheetGenerateRequest | None,
+) -> dict[str, object]:
+    if body is None:
+        return {}
+    extra: dict[str, object] = {}
+    if body.prompt is not None:
+        text = str(body.prompt).strip()
+        if not text:
+            raise BadRequestError("asset_prompt_empty")
+        extra["prompt_override"] = text[:8000]
+    if body.seed is not None:
+        if isinstance(body.seed, bool):
+            raise BadRequestError("asset_seed_invalid")
+        extra["seed"] = int(body.seed)
+    if body.reference_images:
+        project_root = Path(get_project_manager().get_project_path(project_name)).resolve()
+        normalized: list[str] = []
+        for raw in body.reference_images:
+            rel = str(raw or "").strip().replace("\\", "/")
+            parts = [part for part in rel.split("/") if part]
+            if not rel or rel.startswith("/") or not parts or any(part in (".", "..") for part in parts):
+                raise BadRequestError("asset_reference_invalid", name=str(raw))
+            target = project_root.joinpath(*parts)
+            try:
+                resolved = target.resolve()
+                resolved.relative_to(project_root)
+            except (OSError, ValueError) as exc:
+                raise BadRequestError("asset_reference_invalid", name=str(raw)) from exc
+            if not resolved.is_file():
+                raise BadRequestError("asset_reference_missing", name="/".join(parts))
+            normalized.append("/".join(parts))
+        if normalized:
+            extra["reference_images"] = normalized
+    return extra
+
+
 async def _enqueue_asset_generation(
     *,
     asset_type: str,
@@ -664,13 +717,17 @@ async def _enqueue_asset_generation(
     resource_name: str,
     user_id: str,
     _t: Translator,
+    body: AssetSheetGenerateRequest | None = None,
 ) -> dict:
     """项目级资产（character / scene / prop / product）资产图生成共用入队逻辑。
 
-    请求体没有 prompt：描述只取项目里存储的条目，执行时按当次的项目状态重读。
+    请求体可选：不传时描述取项目里存储的条目；传入时支持单次
+    ``prompt`` / ``seed`` / ``reference_images`` 覆盖本次生成，不污染项目描述。
     """
     spec = ASSET_SPECS[asset_type]
     keys = _ASSET_GENERATE_I18N[asset_type]
+    override_payload = await asyncio.to_thread(_asset_override_payload, project_name, body)
+    has_prompt_override = bool(str(override_payload.get("prompt_override") or "").strip())
 
     def _sync() -> tuple[dict, str]:
         project = get_project_manager().load_project(project_name)
@@ -679,19 +736,22 @@ async def _enqueue_asset_generation(
             raise NotFoundError(keys["not_found"], name=resource_name)
         entry = project[spec.bucket_key][resolved]
         description = entry.get("description") if isinstance(entry, dict) else None
-        if not isinstance(description, str) or not description.strip():
+        if not has_prompt_override and (not isinstance(description, str) or not description.strip()):
             raise BadRequestError("asset_description_required", name=resolved)
         return project, resolved
 
     project, resource_key = await asyncio.to_thread(_sync)
     if asset_type in {"product", "character"}:
         ref_count = await _check_asset_limit(project_name, project, asset_type, resource_key)
-        await require_i2i_external_image_supply_if_needed(project, has_references=ref_count > 0)
+        extra_refs = override_payload.get("reference_images")
+        total_refs = int(ref_count or 0) + (len(extra_refs) if isinstance(extra_refs, list) else 0)
+        await require_i2i_external_image_supply_if_needed(project, has_references=total_refs > 0)
 
     task_spec = TaskSpec.from_request(
         task_type=asset_type,
         media_type="image",
         resource_id=resource_key,
+        extra_payload=override_payload or None,
     )
 
     queue = get_generation_queue()
@@ -713,6 +773,7 @@ async def generate_character(
     char_name: str,
     user: CurrentUser,
     _t: Translator,
+    body: AssetSheetGenerateRequest | None = None,
 ):
     """提交角色资产图生成任务到队列，立即返回 task_id。"""
     return await _enqueue_asset_generation(
@@ -721,6 +782,7 @@ async def generate_character(
         resource_name=char_name,
         user_id=user.id,
         _t=_t,
+        body=body,
     )
 
 
@@ -774,6 +836,7 @@ async def generate_scene(
     scene_name: str,
     user: CurrentUser,
     _t: Translator,
+    body: AssetSheetGenerateRequest | None = None,
 ):
     """提交场景资产图生成任务到队列，立即返回 task_id。"""
     return await _enqueue_asset_generation(
@@ -782,6 +845,7 @@ async def generate_scene(
         resource_name=scene_name,
         user_id=user.id,
         _t=_t,
+        body=body,
     )
 
 
@@ -791,6 +855,7 @@ async def generate_prop(
     prop_name: str,
     user: CurrentUser,
     _t: Translator,
+    body: AssetSheetGenerateRequest | None = None,
 ):
     """提交道具资产图生成任务到队列，立即返回 task_id。"""
     return await _enqueue_asset_generation(
@@ -799,6 +864,7 @@ async def generate_prop(
         resource_name=prop_name,
         user_id=user.id,
         _t=_t,
+        body=body,
     )
 
 

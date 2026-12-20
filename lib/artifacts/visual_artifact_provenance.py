@@ -122,6 +122,7 @@ def build_asset_sheet_visual_basis(
     aspect_ratio: str,
     references: Sequence[VisualReference] = (),
     absent: Sequence[InputGap] = (),
+    seed: int | None = None,
 ) -> ArtifactBasis:
     """Describe one character, scene, prop, or product design sheet.
 
@@ -147,6 +148,8 @@ def build_asset_sheet_visual_basis(
         "canvas": {"aspect_ratio": canvas_ratio},
         "references": _reference_evidence(references),
     }
+    if seed is not None:
+        inputs["seed"] = int(seed)
     if asset_type != "product":
         inputs["style"] = {
             "name": style,

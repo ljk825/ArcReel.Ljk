@@ -459,6 +459,8 @@ async def run_formal_image_task(
         optional: dict[str, Any] = {}
         if plan.before_submit is not None:
             optional["before_submit"] = plan.before_submit
+        version_metadata = dict(plan.version_metadata)
+        seed = version_metadata.pop("seed", None)
         commit_formal_output = await asyncio.to_thread(plan.build_commit_callback, generator, formal_outcomes)
         await generator.generate_image_async(
             prompt=plan.prompt,
@@ -470,11 +472,12 @@ async def run_formal_image_task(
             aspect_ratio=plan.aspect_ratio,
             image_size=ctx.image.resolution,
             quality=ctx.image.quality,
+            seed=int(seed) if seed not in (None, "") else None,
             formal_output=True,
             task_id=task_id,
             commit_formal_output=commit_formal_output,
             **optional,
-            **plan.version_metadata,
+            **version_metadata,
         )
 
     try:
@@ -548,6 +551,7 @@ async def run_asset_sheet_image_task(
             aspect_ratio=get_aspect_ratio(project, bucket_key),
             request_basis=frozen.basis.digest,
             build_commit_callback=_build_commit,
+            version_metadata=({"seed": int(payload.get("seed"))} if payload.get("seed") not in (None, "") else {}),
             warnings=frozen.warnings,
         ),
     )

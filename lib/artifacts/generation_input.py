@@ -67,6 +67,8 @@ PROMPT_PENDING_CODE = "script_prompt_pending"
 
 ASSET_DESCRIPTION_REQUIRED_CODE = "asset_description_required"
 
+ASSET_REFERENCE_MISSING_CODE = "asset_reference_missing"
+
 DERIVATIVE_DESCRIPTION_REQUIRED_CODE = "derivative_description_required"
 
 DERIVATIVE_OWNER_SHEET_MISSING_CODE = "derivative_owner_sheet_missing"
@@ -130,6 +132,24 @@ class ManifestInputObservation:
             self._entries = self._manifest.snapshot_entries()
         return self._entries.get(key)
 
+    def observe_raw(self, artifact_path: str) -> ObservedFile | None:
+        """Observe a project-relative file that is not a registered manifest artifact."""
+        raw = str(artifact_path or "").strip().replace("\\", "/")
+        if not raw or raw.startswith("/"):
+            return None
+        parts = [part for part in raw.split("/") if part]
+        if not parts or any(part in (".", "..") for part in parts):
+            return None
+        candidate = self._project_dir.joinpath(*parts)
+        try:
+            resolved = candidate.resolve(strict=False)
+            resolved.relative_to(self._project_dir)
+        except (OSError, ValueError):
+            return None
+        if not resolved.is_file():
+            return None
+        return ObservedFile(artifact_path="/".join(parts), path=resolved)
+
 
 def project_input_observation(project_dir: Path) -> ManifestInputObservation:
     """基于项目目录里产物清单的观测。"""
@@ -188,6 +208,7 @@ class AssetSheetSemantics:
     description: str
     style: str
     style_description: str
+    seed: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -561,6 +582,9 @@ def asset_sheet_input(
     asset_type: str,
     name: str,
     observation: InputObservation,
+    prompt_override: str | None = None,
+    reference_images: Sequence[str] = (),
+    seed: int | None = None,
 ) -> AssetSheetInput:
     """按项目现状为一张资产图备齐生成输入。
 
@@ -580,11 +604,23 @@ def asset_sheet_input(
         raise ValueError("asset sheet style and style description must be strings")
 
     assembly = _Assembly(observation)
-    description = _stored_description(asset)
+    override = str(prompt_override or "").strip()
+    description = override or _stored_description(asset)
     if not description:
         assembly.gap(InputGap(ASSET_DESCRIPTION_REQUIRED_CODE, asset_type, asset_name))
     for original in _asset_originals(asset, spec):
         assembly.add_original(asset_type, asset_name, original)
+    for reference_path in reference_images or ():
+        value = str(reference_path or "").strip()
+        if value:
+            assembly.add_override_reference(asset_type, asset_name, value)
+
+    normalized_seed: int | None = None
+    if seed is not None:
+        try:
+            normalized_seed = int(seed)
+        except (TypeError, ValueError):
+            raise ValueError("seed must be an integer") from None
 
     return AssetSheetInput(
         semantics=AssetSheetSemantics(
@@ -593,6 +629,7 @@ def asset_sheet_input(
             description=description,
             style=style,
             style_description=style_description,
+            seed=normalized_seed,
         ),
         canvas_ratio=_asset_sheet_canvas_ratio(asset, asset_type),
         references=tuple(assembly.references),
@@ -797,6 +834,26 @@ class _Assembly:
             )
         )
 
+    def add_override_reference(self, asset_type: str, name: str, reference_path: str) -> None:
+        """Add an explicit per-request reference image (project-relative path)."""
+        observer = getattr(self._observation, "observe_raw", None)
+        observed = observer(reference_path) if callable(observer) else self._observation.observe(reference_path)
+        if observed is None:
+            self.gap(InputGap(ASSET_REFERENCE_MISSING_CODE, asset_type, name))
+            return
+        self._append(
+            AssembledReference(
+                visual=_visual(
+                    observed,
+                    role="source",
+                    logical_type=asset_type,
+                    logical_id=name,
+                    kind="override_reference",
+                ),
+                artifact_path=observed.artifact_path,
+            )
+        )
+
     def add_owner_sheet(self, spec: AssetSpec, owner: str, asset: Mapping[str, Any]) -> None:
         """衍生资产图的来源：本体资产图未声明或不可用即缺口。"""
 
@@ -923,6 +980,7 @@ def _visual_basis(
                 aspect_ratio=canvas_ratio,
                 references=references,
                 absent=absent,
+                seed=semantics.seed,
             )
         case DerivativeSheetSemantics():
             [*sources] = references
@@ -1006,6 +1064,7 @@ def _freeze(
 
 __all__ = [
     "ASSET_DESCRIPTION_REQUIRED_CODE",
+    "ASSET_REFERENCE_MISSING_CODE",
     "ASSET_SHEET_CANVAS_RATIO",
     "DERIVATIVE_DESCRIPTION_REQUIRED_CODE",
     "DERIVATIVE_OWNER_SHEET_MISSING_CODE",

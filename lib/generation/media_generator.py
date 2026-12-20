@@ -819,6 +819,7 @@ class MediaGenerator:
         reference_images=None,
         aspect_ratio: str = "9:16",
         image_size: str | None = None,
+        seed: int | None = None,
         formal_output: bool = False,
         task_id: str | None = None,
         commit_formal_output: Callable[[Path, Path, Mapping[str, Any]], int] | None = None,
@@ -849,6 +850,9 @@ class MediaGenerator:
 
         if formal_output and commit_formal_output is None:
             raise ValueError("formal image output requires an artifact commit callback")
+        request_metadata: dict[str, Any] = {"aspect_ratio": aspect_ratio, **version_metadata}
+        if seed is not None:
+            request_metadata["seed"] = int(seed)
         output_path, staged_output_path, backend_output_path = await run_sync_transaction(
             self._prepare_image_target_sync,
             resource_type=resource_type,
@@ -856,7 +860,7 @@ class MediaGenerator:
             formal_output=formal_output,
             task_id=task_id,
             prompt=prompt,
-            tracked_metadata={"aspect_ratio": aspect_ratio, **version_metadata},
+            tracked_metadata=request_metadata,
         )
 
         if self._image_backend is None:
@@ -931,6 +935,7 @@ class MediaGenerator:
                             aspect_ratio=aspect_ratio,
                             image_size=image_size,
                             quality=quality,
+                            seed=int(seed) if seed is not None else None,
                             project_name=self.project_name,
                             task_id=task_id,
                         )
@@ -957,7 +962,7 @@ class MediaGenerator:
                 staged_file=staged_output_path,
                 task_id=task_id,
             )
-            metadata: dict[str, Any] = {"aspect_ratio": aspect_ratio, **version_metadata}
+            metadata: dict[str, Any] = dict(request_metadata)
             if staged_output_path is None:
                 new_version = await run_noninterruptible_sync(
                     self.versions.add_version,

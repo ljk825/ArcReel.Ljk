@@ -1582,11 +1582,15 @@ async def execute_asset_sheet_task(
     def _load() -> tuple[dict[str, Any], Path, AssetSheetInput]:
         _project = get_project_manager().load_project(project_name)
         _project_path = get_project_manager().get_project_path(project_name)
+        _refs = payload.get("reference_images")
         _generation_input = asset_sheet_input(
             _project,
             asset_type=kind,
             name=resource_id,
             observation=project_input_observation(_project_path),
+            prompt_override=payload.get("prompt_override"),
+            reference_images=tuple(_refs) if isinstance(_refs, (list, tuple)) else (),
+            seed=payload.get("seed"),
         )
         if (_refusal := _generation_input.refusal) is not None:
             raise input_refusal_error(_refusal)

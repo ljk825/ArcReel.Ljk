@@ -72,11 +72,15 @@ def request_input(
             observation=project_input_observation(path),
         )
     elif task_type in ASSET_SPECS:
+        refs = payload.get("reference_images")
         image_input = asset_sheet_input(
             projects.load_project(project_name),
             asset_type=task_type,
             name=resource_id,
             observation=project_input_observation(path),
+            prompt_override=payload.get("prompt_override"),
+            reference_images=tuple(refs) if isinstance(refs, (list, tuple)) else (),
+            seed=payload.get("seed"),
         )
     elif task_type == DERIVATIVE_TASK_TYPE:
         owner, derivative = split_derivative_artifact_id(resource_id)
