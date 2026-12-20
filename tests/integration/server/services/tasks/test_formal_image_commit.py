@@ -513,7 +513,7 @@ class TestGenerationTasks:
             description="hero",
             style="Anime",
             style_description="cinematic",
-            aspect_ratio="16:9",
+            aspect_ratio="native",
             references=references,
         )
         latest = build_asset_sheet_visual_basis(
@@ -522,7 +522,7 @@ class TestGenerationTasks:
             description="latest definition",
             style="Anime",
             style_description="cinematic",
-            aspect_ratio="16:9",
+            aspect_ratio="native",
             references=references,
         )
         assert captured == [expected]
@@ -571,7 +571,7 @@ class TestGenerationTasks:
             description="queued definition",
             style=str(project.get("style") or ""),
             style_description=str(project.get("style_description") or ""),
-            aspect_ratio="16:9",
+            aspect_ratio="native",
         )
         assert ArtifactBasis.from_evidence_dict(record["artifact_image_basis"]) == expected
 

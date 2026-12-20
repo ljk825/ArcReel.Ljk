@@ -224,75 +224,15 @@ async def test_expired_login_stays_pollable_during_retention(monkeypatch):
     assert proc.reaped.is_set()
 
 
-async def test_cancelled_start_releases_registered_cli_lease(monkeypatch, tmp_path):
-    from server.agent_runtime.cli_manager import CliLifecycleManager
-
-    manager = CliLifecycleManager(data_root=tmp_path)
-    driver = ClaudeCodeDriver(default_cli_path=sys.executable, cli_manager=manager)
-    handle = await driver.open_session(
-        EngineSessionSpec(session_id="s", project_name="p", data_root=tmp_path, project_cwd=tmp_path, user_id="u")
-    )
-    acquired, resume = asyncio.Event(), threading.Event()
-    loop = asyncio.get_running_loop()
-    acquire = manager.leases.acquire
-
-    def gated_acquire(**kwargs):
-        lease = acquire(**kwargs)
-        loop.call_soon_threadsafe(acquired.set)
-        assert resume.wait(5)
-        return lease
-
-    monkeypatch.setattr(manager.leases, "acquire", gated_acquire)
-    task = asyncio.create_task(handle.start())
-    try:
-        async with asyncio.timeout(5):
-            await acquired.wait()
-            task.cancel()
-            resume.set()
-            with pytest.raises(asyncio.CancelledError):
-                await task
-    finally:
-        resume.set()
-    assert manager.leases.active_count("claude_code") == 0
-
-
-async def test_start_uses_current_binary_after_previous_version_was_pruned(monkeypatch, tmp_path):
-    from server.agent_runtime.cli_manager import CliLifecycleManager
-    from tests.unit.lib.agent.test_cli_lifecycle import _install_fake_managed
-
-    data_root = tmp_path / "data"
-    project_cwd = data_root / "projects" / "p"
-    project_cwd.mkdir(parents=True)
-    manager = CliLifecycleManager(data_root=data_root)
-    monkeypatch.delenv("ARCREEL_CLAUDE_CLI_PATH", raising=False)
-    _install_fake_managed(data_root, "A", b"first", leases=manager.leases)
-    handle = await ClaudeCodeDriver(cli_manager=manager).open_session(
-        EngineSessionSpec(session_id="s", project_name="p", data_root=data_root, project_cwd=project_cwd, user_id="u")
-    )
-    latest = _install_fake_managed(data_root, "B", b"second", leases=manager.leases)
-    commands = []
-
-    async def spawn(path, *args, **kwargs):
-        commands.append(path)
-        return CliProcess(args)
-
-    stub_cli_spawn(monkeypatch, spawn)
-    try:
-        await handle.start()
-        assert commands == [str(latest)]
-        assert manager.leases.active_versions("claude_code") == {"B"}
-    finally:
-        await handle.close()
-
-
 @pytest.mark.parametrize("uid", [0, 1000, None], ids=["root", "nonroot", "no-geteuid"])
 async def test_permission_modes_follow_process_identity(monkeypatch, tmp_path, uid):
     set_effective_uid(monkeypatch, uid)
     driver = ClaudeCodeDriver(default_cli_path=sys.executable)
-    modes = ["approval-required", "auto-accept-edits"]
+    modes = ["approval-required", "auto-accept-edits", "auto"]
     if uid != 0:
-        modes.extend(["auto", "full-access"])
+        modes.append("full-access")
     assert driver.capabilities.supported_permission_modes == modes
+    assert driver.capabilities.root_prohibits_full_access is (uid == 0)
 
     async def spawn(*args, **kwargs):
         return proc
@@ -306,7 +246,7 @@ async def test_permission_modes_follow_process_identity(monkeypatch, tmp_path, u
         await handle.start()
         await handle.set_permission_mode("full-access")
         request = proc.written[-1]["request"]
-        assert request == {"subtype": "set_permission_mode", "mode": "acceptEdits" if uid == 0 else "bypassPermissions"}
+        assert request == {"subtype": "set_permission_mode", "mode": "auto" if uid == 0 else "bypassPermissions"}
         proc.emit(type="control_request", request_id="edit", request={"subtype": "can_use_tool", "tool_name": "Edit"})
         await asyncio.wait_for(proc.response_written.wait(), 3)
         response = proc.written[-1]["response"]
@@ -317,21 +257,19 @@ async def test_permission_modes_follow_process_identity(monkeypatch, tmp_path, u
 
 
 _UNATTENDED_TOOL_CASES = [
-    ("mcp__arcreel__inspect_images", True),
+    ("mcp__arcreel__inspect_media", True),
     ("mcp__arcreel__get_project_content", True),
     ("mcp__arcreel__generate_assets", False),
     ("Bash", False),
     ("Write", False),
     ("mcp__thirdparty__search", False),
-    ("mcp__arcreel__x__inspect_images", False),
-    ("mcp__arcreel___inspect_images", False),
+    ("mcp__arcreel__x__inspect_media", False),
+    ("mcp__arcreel___inspect_media", False),
     ("mcp__arcreel__", False),
 ]
 
 
-async def _can_use_tool_behaviors(
-    monkeypatch, tmp_path, *, role, permission_mode, tool_names=None, allow_review_tools=True
-) -> dict[str, str]:
+async def _can_use_tool_behaviors(monkeypatch, tmp_path, *, role, permission_mode, tool_names=None) -> dict[str, str]:
     async def spawn(*args, **kwargs):
         return proc
 
@@ -344,7 +282,6 @@ async def _can_use_tool_behaviors(
         project_cwd=tmp_path,
         user_id="u",
         role=role,
-        allow_review_tools=allow_review_tools,
         permission_mode=permission_mode,
     )
     handle = await ClaudeCodeDriver(default_cli_path=sys.executable).open_session(spec)
@@ -368,23 +305,15 @@ async def _can_use_tool_behaviors(
     return behaviors
 
 
-@pytest.mark.parametrize("uid", [0, 1000])
-async def test_review_allows_only_declared_read_only_tools(monkeypatch, tmp_path, uid):
-    set_effective_uid(monkeypatch, uid)
-    behaviors = await _can_use_tool_behaviors(monkeypatch, tmp_path, role="review", permission_mode="full-access")
-    assert behaviors == {name: "allow" if allowed else "deny" for name, allowed in _UNATTENDED_TOOL_CASES}
-
-
-async def test_review_without_tools_rejects_even_read_only_requests(monkeypatch, tmp_path):
+async def test_probe_without_tools_rejects_even_read_only_requests(monkeypatch, tmp_path):
     behaviors = await _can_use_tool_behaviors(
         monkeypatch,
         tmp_path,
-        role="review",
+        role="probe",
         permission_mode="approval-required",
-        tool_names=["mcp__arcreel__inspect_images"],
-        allow_review_tools=False,
+        tool_names=["mcp__arcreel__inspect_media"],
     )
-    assert behaviors == {"mcp__arcreel__inspect_images": "deny"}
+    assert behaviors == {"mcp__arcreel__inspect_media": "deny"}
 
 
 async def test_probe_cli_version_reaps_process_on_cancellation_and_ignores_nonzero_exit(monkeypatch):
@@ -417,15 +346,7 @@ async def test_probe_cli_version_reaps_process_on_cancellation_and_ignores_nonze
     assert await probe_cli_version(sys.executable, {}) is None
 
 
-async def test_session_close_cancellation_still_completes_teardown_and_releases_lease(monkeypatch, tmp_path):
-    from lib.agent.cli_lifecycle import CliLeaseManager
-    from server.agent_runtime.cli_manager import CliLifecycleManager
-
-    leases = CliLeaseManager(data_root=tmp_path)
-    cli_manager = CliLifecycleManager(data_root=tmp_path, leases=leases)
-    lease = leases.acquire(
-        engine_kind="claude_code", executable_path=sys.executable, session_id="s-cancel", version="1.0.0"
-    )
+async def test_session_close_cancellation_still_completes_teardown(monkeypatch, tmp_path):
     temp_dir = tmp_path / "session-temp"
     temp_dir.mkdir()
 
@@ -459,9 +380,8 @@ async def test_session_close_cancellation_still_completes_teardown_and_releases_
         project_cwd=tmp_path,
         user_id="u",
     )
-    handle = ClaudeCodeSessionHandle(spec=spec, cli_path=sys.executable, cli_manager=cli_manager, limits_cache={})
+    handle = ClaudeCodeSessionHandle(spec=spec, cli_path=sys.executable, limits_cache={})
     handle._process = _SlowExitProc()
-    handle._cli_lease = lease
     handle._temp_dir = temp_dir
 
     close_task = asyncio.create_task(handle.close())
@@ -474,7 +394,6 @@ async def test_session_close_cancellation_still_completes_teardown_and_releases_
         await handle.close()
 
     assert not temp_dir.exists()
-    assert not leases.active_versions("claude_code")
     assert [event async for event in handle.events()] == []
 
 
@@ -509,15 +428,7 @@ async def test_overlong_stderr_line_and_done_failed_task_drain_cleanly(tmp_path)
     await cancel_and_drain_tasks([failed_task])
 
 
-async def test_close_with_interrupt_value_error_still_shuts_down_subprocess_and_releases_lease(monkeypatch, tmp_path):
-    from lib.agent.cli_lifecycle import CliLeaseManager
-    from server.agent_runtime.cli_manager import CliLifecycleManager
-
-    leases = CliLeaseManager(data_root=tmp_path)
-    cli_manager = CliLifecycleManager(data_root=tmp_path, leases=leases)
-    lease = leases.acquire(
-        engine_kind="claude_code", executable_path=sys.executable, session_id="s-interrupt-err", version="1.0.0"
-    )
+async def test_close_with_interrupt_value_error_still_shuts_down_subprocess(monkeypatch, tmp_path):
     proc = WaitingProcess()
 
     spec = EngineSessionSpec(
@@ -527,9 +438,8 @@ async def test_close_with_interrupt_value_error_still_shuts_down_subprocess_and_
         project_cwd=tmp_path,
         user_id="u",
     )
-    handle = ClaudeCodeSessionHandle(spec=spec, cli_path=sys.executable, cli_manager=cli_manager, limits_cache={})
+    handle = ClaudeCodeSessionHandle(spec=spec, cli_path=sys.executable, limits_cache={})
     handle._process = proc
-    handle._cli_lease = lease
 
     async def _overlong_interrupt() -> None:
         raise ValueError("Separator is not found, and chunk exceed the limit")
@@ -538,4 +448,3 @@ async def test_close_with_interrupt_value_error_still_shuts_down_subprocess_and_
     await handle.close(interrupt_first=True)
 
     assert proc.reaped.is_set()
-    assert not leases.active_versions("claude_code")

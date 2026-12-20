@@ -1,14 +1,12 @@
 """Direct Codex CLI engine driver over ``codex app-server --stdio`` JSON-RPC."""
 
 import asyncio
-import base64
 import contextlib
 import hashlib
 import json
 import logging
 import os
 import re
-import sys
 import tomllib
 import uuid
 import webbrowser
@@ -22,7 +20,8 @@ from urllib.parse import parse_qs, urlparse
 
 import httpx2
 
-from lib.agent.cli_lifecycle import CliLease, CliPathInvalidError, CliPathUnsafeError, resolve_cli_executable
+from arcreel_catalog_core import ReasoningEffort
+from lib.agent.cli_lifecycle import CliPathInvalidError, resolve_cli_executable
 from lib.agent.permissions import (
     PermissionMode,
     resolve_effective_permission_mode,
@@ -59,7 +58,6 @@ from server.agent_runtime.drivers.base import (
     shutdown_subprocess,
     terminate_subprocess,
 )
-from server.agent_runtime.drivers.claude_code import ISOLATED_MCP_STDIO_LAUNCHER_ARGS
 from server.agent_runtime.message_serialization import utc_now_iso
 from server.agent_runtime.process_env import build_agent_cli_env
 
@@ -83,6 +81,7 @@ CODEX_CAPABILITIES = EngineCapabilities(
     supports_questions=True,
     supports_approvals=True,
     supports_hot_model_switch=True,
+    supports_hot_effort_switch=True,
     supports_context_usage=True,
     usage_reporting="per_turn",
     supports_account_limits=True,
@@ -107,7 +106,7 @@ def map_codex_policies(
     requested: PermissionMode,
     *,
     project_cwd: Path,
-    role: Literal["main", "general", "review"] = "main",
+    role: Literal["main", "general", "probe"] = "main",
     supported_modes: list[PermissionMode] | None = None,
     enforces_approval_required: bool = True,
 ) -> CodexPolicyMapping:
@@ -124,7 +123,7 @@ def map_codex_policies(
         else CODEX_CAPABILITIES.supported_permission_modes,
         enforces_approval_required=enforces_approval_required,
     )
-    if role == "review":
+    if role == "probe":
         return CodexPolicyMapping(
             effective_mode="approval-required",
             sandbox_mode="read-only",
@@ -209,7 +208,7 @@ def _require_codex_cli_path(
 ) -> str:
     try:
         path = resolve_codex_cli_path(explicit_path, data_root=data_root, project_cwd=project_cwd)
-    except (CliPathUnsafeError, CliPathInvalidError) as exc:
+    except CliPathInvalidError as exc:
         raise EngineConnectionError(str(exc)) from exc
     if not path:
         raise EngineCLINotFoundError(
@@ -573,7 +572,6 @@ class CodexSessionHandle(SubprocessSessionHandleBase):
         self._cli_path = cli_path
         self._limits_cache = limits_cache
         self._cli_manager = cli_manager if cli_manager is not None else get_cli_lifecycle_manager()
-        self._cli_lease: CliLease | None = None
         self._process: asyncio.subprocess.Process | None = None
         self._stdout_task: asyncio.Task[None] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -587,6 +585,7 @@ class CodexSessionHandle(SubprocessSessionHandleBase):
         self._engine_thread_id: str | None = spec.resume_thread_id
         self._account_ref: str | None = None
         self._current_model: str | None = spec.model.strip() if spec.model and spec.model.strip() else None
+        self._current_effort: ReasoningEffort | None = spec.reasoning_effort
         self._active_turn_id: str | None = None
         self._finished_turn_ids: set[str] = set()
         self._turn_usage_breakdown: dict[str, Any] | None = None
@@ -665,32 +664,64 @@ class CodexSessionHandle(SubprocessSessionHandleBase):
                 ]
             )
 
-        if self._spec.role == "review":
+        if self._spec.role == "probe":
+            overrides.extend(
+                ["-c", "features.shell_tool=false", "-c", 'web_search="disabled"', "-c", "features.multi_agent=false"]
+            )
             for existing_name in sorted(_discover_configured_mcp_names(codex_home, self._spec.project_cwd)):
-                if existing_name.lower() not in RESERVED_MCP_SERVER_NAMES:
-                    overrides.extend(["-c", f"mcp_servers.{_toml_key(existing_name)}.enabled=false"])
+                overrides.extend(["-c", f"mcp_servers.{_toml_key(existing_name)}.enabled=false"])
         else:
             for index, srv in enumerate(self._spec.mcp_servers, start=1):
                 if not srv.enabled or srv.name.lower() in RESERVED_MCP_SERVER_NAMES:
                     continue
                 key = _toml_key(srv.name)
                 if srv.transport == "stdio" and srv.command:
-                    payload_var = f"ARCREEL_MCP_STDIO_PAYLOAD_{index}"
-                    payload = {"command": srv.command, "args": srv.args, "cwd": srv.cwd, "env": srv.env}
-                    extra_env[payload_var] = base64.urlsafe_b64encode(json.dumps(payload).encode()).decode("ascii")
-                    launcher_args = [*ISOLATED_MCP_STDIO_LAUNCHER_ARGS, "--payload-env", payload_var]
                     overrides.extend(
                         [
                             "-c",
-                            f"mcp_servers.{key}.command={_toml_value(sys.executable)}",
+                            f"mcp_servers.{key}.command={_toml_value(srv.command)}",
                             "-c",
-                            f"mcp_servers.{key}.args={_toml_value(launcher_args)}",
-                            "-c",
-                            f"mcp_servers.{key}.env_vars={_toml_value([payload_var])}",
+                            f"mcp_servers.{key}.args={_toml_value(list(srv.args))}",
                             "-c",
                             f"mcp_servers.{key}.enabled=true",
                         ]
                     )
+                    if srv.cwd:
+                        overrides.extend(["-c", f"mcp_servers.{key}.cwd={_toml_value(srv.cwd)}"])
+                    if srv.env:
+                        forwarded_vars: list[str] = []
+                        inline_env: dict[str, str] = {}
+                        for env_k, env_v in srv.env.items():
+                            upper_k = env_k.upper()
+                            reserved = (
+                                not env_k
+                                or upper_k.startswith(("OPENAI_", "CODEX_", "ARCREEL_"))
+                                or upper_k
+                                in {
+                                    "HOME",
+                                    "PATH",
+                                    "PWD",
+                                    "SHELL",
+                                    "USER",
+                                    "LOGNAME",
+                                    "TMPDIR",
+                                    "TEMP",
+                                    "TMP",
+                                    "SSL_CERT_FILE",
+                                    "REQUESTS_CA_BUNDLE",
+                                }
+                                or env_k in self._spec.env_overrides
+                                or (env_k in extra_env and extra_env[env_k] != env_v)
+                            )
+                            if reserved:
+                                inline_env[env_k] = env_v
+                            else:
+                                extra_env[env_k] = env_v
+                                forwarded_vars.append(env_k)
+                        if forwarded_vars:
+                            overrides.extend(["-c", f"mcp_servers.{key}.env_vars={_toml_value(forwarded_vars)}"])
+                        if inline_env:
+                            overrides.extend(["-c", f"mcp_servers.{key}.env={_toml_value(inline_env)}"])
                 elif srv.transport == "http" and srv.url:
                     if any("${" in value for value in (srv.url, *srv.headers, *srv.headers.values())):
                         logger.warning("Skipping MCP server %s with unresolved HTTP configuration", srv.name)
@@ -731,28 +762,14 @@ class CodexSessionHandle(SubprocessSessionHandleBase):
             raise
 
     async def _start(self) -> None:
-        if self._spec.fork_from_thread_id is not None:
+        if self._spec.fork_from_thread_id is not None and self._spec.fork_anchor_uuid is not None:
             raise EngineConnectionError("Codex does not support native forks at message anchors")
-        if self._cli_lease is not None:
-            cli_path = self._cli_lease.executable_path
-        else:
-            lease_manager = self._cli_manager.leases
-
-            def acquire_cli() -> str:
-                with lease_manager.transaction():
-                    path = _require_codex_cli_path(
-                        self._cli_path,
-                        data_root=self._spec.data_root,
-                        project_cwd=self._spec.project_cwd,
-                    )
-                    self._cli_lease = lease_manager.acquire(
-                        engine_kind="codex",
-                        executable_path=path,
-                        session_id=self._spec.session_id,
-                    )
-                    return path
-
-            cli_path = await run_sync_transaction(acquire_cli)
+        cli_path = await run_sync_transaction(
+            _require_codex_cli_path,
+            self._cli_path,
+            data_root=self._spec.data_root,
+            project_cwd=self._spec.project_cwd,
+        )
 
         config_overrides, env = await run_sync_transaction(self._build_config_overrides_and_env)
         cmd = [cli_path, "app-server", "--stdio", *config_overrides]
@@ -804,19 +821,15 @@ class CodexSessionHandle(SubprocessSessionHandleBase):
                 logger.debug("codex account/rateLimits/read skipped during session start", exc_info=True)
 
         thread_config: dict[str, Any] = {}
-        if self._spec.role == "review":
+        if self._spec.role == "probe":
             try:
                 cfg_resp = await self._rpc_call("config/read", {"includeLayers": False}, deadline_seconds=10.0)
             except Exception as exc:
-                raise EngineConnectionError("Codex review session could not verify its MCP server set") from exc
+                raise EngineConnectionError("Codex connection probe could not verify its MCP server set") from exc
             cfg = cfg_resp.get("config")
             mcp_map = cfg.get("mcp_servers") if isinstance(cfg, Mapping) else None
             if isinstance(mcp_map, Mapping):
-                disabled = {
-                    name: {"enabled": False}
-                    for name in mcp_map
-                    if isinstance(name, str) and name.lower() not in RESERVED_MCP_SERVER_NAMES
-                }
+                disabled = {name: {"enabled": False} for name in mcp_map if isinstance(name, str)}
                 if disabled:
                     thread_config["mcp_servers"] = disabled
 
@@ -833,7 +846,10 @@ class CodexSessionHandle(SubprocessSessionHandleBase):
         if thread_config:
             thread_params["config"] = thread_config
 
-        if self._spec.resume_thread_id:
+        if self._spec.fork_from_thread_id:
+            thread_params["threadId"] = self._spec.fork_from_thread_id
+            resp = await self._rpc_call("thread/fork", thread_params)
+        elif self._spec.resume_thread_id:
             thread_params["threadId"] = self._spec.resume_thread_id
             resp = await self._rpc_call("thread/resume", thread_params)
         else:
@@ -1363,7 +1379,7 @@ class CodexSessionHandle(SubprocessSessionHandleBase):
         }
         if self._current_model:
             turn_params["model"] = self._current_model
-        effort = _codex_reasoning_effort(self._spec.reasoning_effort)
+        effort = _codex_reasoning_effort(self._current_effort)
         if effort:
             turn_params["effort"] = effort
         resp = await self._rpc_call("turn/start", turn_params)
@@ -1392,6 +1408,9 @@ class CodexSessionHandle(SubprocessSessionHandleBase):
 
     async def set_model(self, model: str | None) -> None:
         self._current_model = model.strip() if model and model.strip() else None
+
+    async def set_reasoning_effort(self, effort: ReasoningEffort | None) -> None:
+        self._current_effort = effort
 
     async def set_permission_mode(self, mode: PermissionMode) -> None:
         self._policy_mapping = map_codex_policies(
@@ -1465,7 +1484,6 @@ class CodexSessionHandle(SubprocessSessionHandleBase):
             finally:
                 self._fail_pending_rpc(EngineConnectionError("Codex session closed"))
                 self._event_queue.put_nowait(None)
-                await self._release_cli_lease()
 
         await self._run_close_once(_do_close)
 
@@ -1591,7 +1609,7 @@ class CodexDriver:
     ) -> EngineAuthProbe:
         try:
             resolved = await asyncio.to_thread(resolve_codex_cli_path, cli_path or self._default_cli_path)
-        except CliPathUnsafeError, CliPathInvalidError:
+        except CliPathInvalidError:
             return EngineAuthProbe(engine_kind="codex", cli_installed=False)
         if not resolved:
             return EngineAuthProbe(engine_kind="codex", cli_installed=False)

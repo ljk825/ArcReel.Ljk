@@ -253,6 +253,7 @@ class TestGenerateTtsSingle:
                 "audio_backend": "dashscope/qwen3-tts-flash",
                 "narration_voice": "Cherry",
                 "narration_speed": None,
+                "narration_emotion": None,
             }
 
             rejected = await client.post(

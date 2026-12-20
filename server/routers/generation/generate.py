@@ -35,6 +35,7 @@ from lib.config.resolver import (
 from lib.generation.asset_admission import AssetTarget, idle_asset_write
 from lib.generation.generation_queue import get_generation_queue
 from lib.generation.generation_queue_client import TaskSpec
+from lib.generation.spec import resolve_target_settings
 from lib.generation.video_request_facts import (
     VideoRequestFactsFailure,
     storyboard_duration_failure,
@@ -50,7 +51,6 @@ from lib.project.project_manager import get_project_manager, is_reference_video_
 from lib.script.script_editor import resolve_items
 from lib.script.script_models import get_generated_assets, is_pending_authoring
 from lib.script.script_skeleton import resolve_script_kind
-from lib.script.shot_models import shot_project
 from lib.script.storyboard_sequence import (
     EndFrameImageUnavailable,
     StoryboardImageUnavailable,
@@ -103,11 +103,13 @@ def _resolve_request_artifact_episode(
 
 
 class GenerateStoryboardRequest(BaseModel):
+    count: int = Field(default=1, ge=1, le=8, strict=True)
     prompt: str
     script_file: str
 
 
 class GenerateVideoRequest(BaseModel):
+    count: int = Field(default=1, ge=1, le=8, strict=True)
     model_config = ConfigDict(extra="forbid")
 
     prompt: str
@@ -125,6 +127,7 @@ class AssetSheetGenerateRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    count: int = Field(default=1, ge=1, le=8, strict=True)
     prompt: str | None = None
     seed: int | None = None
     reference_images: list[str] | None = None
@@ -187,7 +190,13 @@ async def generate_storyboard(
         require_admitted_storyboard_references(project, [resolved[0]])
         previous_id = planned_previous_storyboard_id(items, id_field, resolved[1])
 
-        return shot_project(project, resolved[0]), script, episode, pm_local.get_project_path(project_name), previous_id
+        return (
+            resolve_target_settings(project, resolved[0]),
+            script,
+            episode,
+            pm_local.get_project_path(project_name),
+            previous_id,
+        )
 
     project, script, episode, path, previous_id = await run_sync_transaction(_sync)
     queue = get_generation_queue()
@@ -228,7 +237,7 @@ async def generate_storyboard(
         script_file=req.script_file,
     )
 
-    result = await submit_web_task(queue, project_name, user.id, spec)
+    result = await submit_web_task(queue, project_name, user.id, spec, count=req.count)
 
     return {
         **result,
@@ -290,7 +299,7 @@ async def generate_video(
             raise BadRequestError("generate_storyboard_first", segment_id=segment_id) from None
         except ValueError:
             raise BadRequestError("invalid_storyboard_image_path", segment_id=segment_id) from None
-        return shot_project(project, resolved[0]), resolved[0]
+        return resolve_target_settings(project, resolved[0]), resolved[0]
 
     project, item = await run_sync_transaction(_sync)
 
@@ -335,7 +344,7 @@ async def generate_video(
         extra_payload=extra_payload,
     )
 
-    result = await submit_web_task(get_generation_queue(), project_name, user.id, spec)
+    result = await submit_web_task(get_generation_queue(), project_name, user.id, spec, count=req.count)
 
     return {
         **result,
@@ -710,11 +719,16 @@ def _asset_override_payload(
     return extra
 
 
+class AssetCount(BaseModel):
+    count: int = Field(default=1, ge=1, le=8, strict=True)
+
+
 async def _enqueue_asset_generation(
     *,
     asset_type: str,
     project_name: str,
     resource_name: str,
+    count: int,
     user_id: str,
     _t: Translator,
     body: AssetSheetGenerateRequest | None = None,
@@ -738,7 +752,7 @@ async def _enqueue_asset_generation(
         description = entry.get("description") if isinstance(entry, dict) else None
         if not has_prompt_override and (not isinstance(description, str) or not description.strip()):
             raise BadRequestError("asset_description_required", name=resolved)
-        return project, resolved
+        return resolve_target_settings(project, entry), resolved
 
     project, resource_key = await asyncio.to_thread(_sync)
     if asset_type in {"product", "character"}:
@@ -755,7 +769,7 @@ async def _enqueue_asset_generation(
     )
 
     queue = get_generation_queue()
-    result = await submit_web_task(queue, project_name, user_id, task_spec)
+    result = await submit_web_task(queue, project_name, user_id, task_spec, count=count)
 
     return {
         **result,
@@ -779,6 +793,7 @@ async def generate_character(
     return await _enqueue_asset_generation(
         asset_type="character",
         project_name=project_name,
+        count=body.count if body else 1,
         resource_name=char_name,
         user_id=user.id,
         _t=_t,
@@ -793,6 +808,7 @@ async def generate_character_derivative(
     derivative_name: str,
     user: CurrentUser,
     _t: Translator,
+    req: AssetCount | None = None,
 ):
     """提交角色衍生资产图生成任务到队列，立即返回 task_id。
 
@@ -810,6 +826,9 @@ async def generate_character_derivative(
     except KeyError as exc:
         raise NotFoundError("character_not_found", name=char_name) from exc
 
+    from lib.generation.spec import asset_settings
+
+    project = asset_settings(project, DERIVATIVE_TASK_TYPE, source.target.artifact_id)
     await _check_asset_limit(project_name, project, "character", source.derivative_key, source.owner_key)
     provider_id = await _require_i2i_image_provider_configured(project)
 
@@ -819,7 +838,9 @@ async def generate_character_derivative(
         resource_id=source.target.artifact_id,
         prompt=build_derivative_sheet_instruction(source.description),
     )
-    result = await submit_web_task(get_generation_queue(), project_name, user.id, spec, provider_id=provider_id)
+    result = await submit_web_task(
+        get_generation_queue(), project_name, user.id, spec, provider_id=provider_id, count=req.count if req else 1
+    )
     return {
         **result,
         "message": _submission_message(
@@ -842,6 +863,7 @@ async def generate_scene(
     return await _enqueue_asset_generation(
         asset_type="scene",
         project_name=project_name,
+        count=body.count if body else 1,
         resource_name=scene_name,
         user_id=user.id,
         _t=_t,
@@ -861,6 +883,7 @@ async def generate_prop(
     return await _enqueue_asset_generation(
         asset_type="prop",
         project_name=project_name,
+        count=body.count if body else 1,
         resource_name=prop_name,
         user_id=user.id,
         _t=_t,
@@ -874,11 +897,13 @@ async def generate_product(
     product_name: str,
     user: CurrentUser,
     _t: Translator,
+    req: AssetCount | None = None,
 ):
     """提交商品标准参考图（product sheet）生成任务到队列，立即返回 task_id。"""
     return await _enqueue_asset_generation(
         asset_type="product",
         project_name=project_name,
+        count=req.count if req else 1,
         resource_name=product_name,
         user_id=user.id,
         _t=_t,

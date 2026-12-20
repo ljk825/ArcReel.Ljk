@@ -32,7 +32,7 @@ ArcReel Agent supports two source categories:
 
 You can run multiple sessions bound to different provider credentials or direct Agent connections concurrently within the same project. While a session is idle, you can switch provider models or direct connections on the same Harness, reasoning effort, and the four-level permission mode (`approval-required` < `auto-accept-edits` < `auto` < `full-access`, defaulting to `auto`) from the chat composer; to switch to a different underlying Harness, start a new session. Models you favorite in the model picker stay favorited across all sessions. If the current Harness does not support the selected permission mode, the session uses a safer mode the Harness supports, and the chat composer shows the mode in effect and why; if the Harness cannot enforce `approval-required`, the session refuses to start instead of downgrading.
 
-When the Agent requests approval to generate storyboard grids, the card lists eligible shots and explains any skips. If a selected shot is missing a storyboard prompt, `generate_grid` submits no tasks for the entire batch. The card shows zero eligible shots. Add the missing prompt and try again. With `submit_generation`, other eligible groups can still run, and only those groups count toward the estimate.
+When the Agent requests storyboard grids, the approval card lists eligible shots and explains skips. Only eligible groups contribute to the estimate and run through `submit_generation`.
 
 ### Queue, steer, and rewrite messages {#queued-messages}
 
@@ -44,9 +44,9 @@ You can send more messages while the agent works. The server keeps pending messa
 - After an interruption, check the queue. When the session is idle, you can select **Send now**. The server checks events and task receipts. If delivery remains uncertain, the message shows **Unknown** and will not be resent automatically. Check the conversation and tasks before asking for another generation.
 - To rewrite a sent message, clear the remaining pending messages first, then select **Stop and continue from here**. ArcReel tries to fork immediately before that message. If the Harness cannot fork at that exact point, a new session receives only a text summary of the earlier conversation and your replacement message. The original session stays available for reading. Existing generation tasks remain accessible and are neither cancelled nor resubmitted.
 
-### CLI Detection and Managed Installation {#cli-lifecycle}
+### CLI Detection and Path Configuration {#cli-lifecycle}
 
-Open **Settings → Agent → Harness** to check installation, version, path source and active leases for Claude Code, Codex, Pi and Antigravity / ACP. Select **Install Managed** to follow download and verification progress, or specify an executable path. Under **Runtime settings**, adjust concurrent sessions and the idle cleanup delay.
+Open **Settings → Agent → Harness** to check installation status, version, and path source for Claude Code, Codex, Pi, and Antigravity / ACP, or specify an explicit executable path for any Harness. Under **Runtime settings**, adjust concurrent sessions and the idle cleanup delay.
 
 1. Open **My Agents** and select **Add Agent**. For **Provider models**, enter a name and choose a provider and Harness. Use all compatible models or select a subset. New sessions use the first available model if you leave the default unset.
 2. For **Subscription account (OAuth)**, select **Connect account** on the Claude Code, Codex or Antigravity card and sign in. For **Local ACP program**, choose a preset or select **Custom command** to enter a command and arguments. Both options accept multiple model IDs. You can also select models detected for the subscription. Leave the default unset to use the CLI default.
@@ -69,13 +69,9 @@ To connect an external agent, open **Settings → Agent → External Access**. A
   - **Cursor** — Add the configuration to `.cursor/mcp.json`.
   - **Generic JSON** — Use this for other MCP clients that support Streamable HTTP.
 
-ArcReel downloads managed releases from official sources, verifies SHA-256 and installs them under `runtime/managed-cli` in the data directory. Pi uses [official releases](https://github.com/earendil-works/pi/releases). Click **Update** to update a managed installation. A failed check leaves the previous version in place. Sessions using the old version can continue running.
+The Docker runtime image pre-bundles the standalone [Pi release](https://github.com/earendil-works/pi/releases) (`/opt/pi`) and Node.js so unified provider API-key users work out of the box. Claude Code, Codex, Antigravity, and other local ACP agents reuse executables on the runtime environment's `PATH` (the host for source deployments, or binaries installed/mounted inside the container for Docker deployments) or an explicit configured path (local ACP presets also discover and cache entries from the official ACP Registry). For a manual npm installation of Pi in source deployments, run `npm install -g @earendil-works/pi-coding-agent`.
 
-The Docker runtime image includes Node.js. The desktop app supplies it on desktop. Source deployments look for system Node.js on the service and login shell `PATH`. The official standalone Pi release runs directly. For a manual npm installation, use `npm install -g --ignore-scripts @earendil-works/pi-coding-agent`.
-
-When you use a provider API key, ArcReel chooses the key reference format based on the Pi version. If you use a wrapper script, make sure it forwards `--version` and prints the Pi version number. If ArcReel cannot identify the version, use the Pi executable directly or switch to the managed version.
-
-ArcReel checks explicit paths first, then managed installations, then the login shell `PATH`. Clear any explicit path to use the managed version. ArcReel checks explicit paths with `realpath` and rejects paths inside projects or anywhere in the ArcReel data directory outside managed storage.
+ArcReel checks explicit paths first, then the matching environment variable, then the login shell `PATH`. When invoking Pi with a provider API key, ArcReel probes `--version` to select the key reference format and defaults to modern explicit environment variable references if a wrapper script does not print a version number.
 
 ## 2. OAuth Sign-In and Team Compliance Guidance {#oauth-and-compliance}
 
@@ -89,7 +85,7 @@ On a workstation with a desktop browser, open Settings → Agent, add a subscrip
 
 On a headless Linux server or inside a Docker container, ArcReel presents a device-code flow or an "Open authorization page → paste callback URL" flow directly in the web UI, requiring no SSH terminal access.
 
-To preserve sign-in state across container rebuilds, mount the per-Harness state volumes (`claude_data`, `codex_data`, `gemini_data`, `pi_data`); if any connection configures a custom `state_dir` outside those four defaults, mount and persist that directory as well (see [Persistent Directories](../ops/deployment.md#sqlite-volumes) and [Backup and Restore](../ops/deployment.md#backup-and-restore)). On cold resume, when the underlying Harness reports an explicit account identity (such as an email or account ID), ArcReel verifies host and account identity and blocks sending on mismatch to prevent silent cross-account mixing; note that when Antigravity does not return an email, identity falls back to `state_dir`, so switching accounts within the same state directory cannot be detected automatically.
+To preserve sign-in state across container rebuilds, mount the per-Harness state volumes (`claude_data`, `codex_data`, `gemini_data`, `pi_data`); if any connection configures a custom `state_dir` outside those four defaults, mount and persist that directory as well (Antigravity multi-profile isolation separates `--gemini-dir`, `--app-data-dir`, and file-backed token storage; see [Persistent Directories](../ops/deployment.md#sqlite-volumes) and [Backup and Restore](../ops/deployment.md#backup-and-restore)). On cold resume, if the signed-in subscription account differs from the one that created the session, the composer shows a non-blocking notice and continuing uses the currently signed-in account.
 
 ### 2.3 Team-Shared Instance Compliance Guidance {#team-compliance}
 
@@ -101,14 +97,14 @@ Every embedded session automatically mounts the built-in `arcreel` loopback Stre
 
 Both hosts show the same risk information for shared tools. MCP annotations identify read-only and destructive operations. Tool descriptions distinguish edits from paid generation. A batch takes the highest risk of its operations. The external host decides which calls to allow.
 
-If you have saved permission rules, review them after upgrading. Use `preview_video_generation` to check a quote and `submit_video_generation` to submit a paid batch. Use `create_timeline` to start from a script and `copy_timeline` to copy an existing cut. Use `rename_timeline`, `restore_timeline_revision` and `delete_timeline` to manage timelines. Rules for the old names `generate_videos` and `manage_timeline` do not apply to these tools.
+If you have saved permission rules, review them after upgrading. Use `estimate_generation` to check a quote and `submit_generation` to submit a paid batch. Use `create_timeline` to start from a script and `copy_timeline` to copy an existing cut. Use `rename_timeline`, `restore_timeline_revision` and `delete_timeline` to manage timelines. Rules for the old names `generate_videos` and `manage_timeline` do not apply to these tools.
 
 **Settings → Agent → MCP servers** opens with **Entire instance (all projects)** selected. Changes at this scope affect all projects. To change just one project, select it in the scope menu and verify its name before adding a server or overriding an inherited switch. Session overrides apply only to the corresponding session.
 
 - **Three-layer precedence**: instance → project → session overrides, supporting both `stdio` and `http` transports.
 - **Encrypted secret storage**: sensitive environment variables, headers, and client secrets are stored in the server-side `SecretStore` or expanded via `${ENV_VAR}`, never saved as plaintext in config files.
 - **Read-only local CLI discovery and import**: scans existing Claude Code, Codex, and Antigravity MCP configs on the host for one-click import without ever writing back to external CLI config files. Import automatically strips hardcoded secrets matching built-in sensitive key/header name and value-prefix rules, but custom auth headers outside those patterns may remain in plain fields—review imported environment variables and headers after import and move any sensitive values into encrypted secret fields.
-- **Isolation boundaries**: process-environment filtering ensures third-party MCP subprocesses do not receive `ARCREEL_API_TOKEN` or media provider secrets via environment variables. However, credentials of enabled third-party MCP servers are visible to that session's CLI/MCP runtime environment, and `stdio` subprocesses run as the same OS user as ArcReel with the same file-read permissions (including credential files on disk); see [Container Permissions and Runtime Boundaries](../ops/deployment.md#container-permissions-and-sandbox) and the [threat model](https://github.com/ArcReel/ArcReel/blob/main/docs/security/threat-model.md). Visual review child sessions (`delegate_task(role="review")`) mount no third-party MCP servers and receive a server-enforced read-only `arcreel` MCP token subset; this token restricts the `arcreel` MCP tool surface only and does not restrict host shell or filesystem capabilities of custom local ACP executables, so do not treat it as a general-purpose read-only sandbox.
+- **Isolation boundaries**: process-environment filtering ensures third-party MCP subprocesses do not receive `ARCREEL_API_TOKEN` or media provider secrets via environment variables. However, credentials of enabled third-party MCP servers are visible to that session's CLI/MCP runtime environment, and `stdio` subprocesses run as the same OS user as ArcReel with the same file-read permissions (including credential files on disk); see [Container Permissions and Runtime Boundaries](../ops/deployment.md#container-permissions-and-sandbox) and the [threat model](https://github.com/ArcReel/ArcReel/blob/main/docs/security/threat-model.md). Child sessions inherit the parent permission ceiling and cannot delegate again.
 
 ## 4. Dual-Scope LLM Wiki Memory {#llm-wiki-memory}
 

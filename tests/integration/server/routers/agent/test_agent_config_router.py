@@ -12,7 +12,7 @@ from httpx2 import ASGITransport, AsyncClient
 from sqlalchemy import inspect
 from starlette.requests import ClientDisconnect
 
-from lib.agent.cli_lifecycle import CliPathUnsafeError
+from lib.agent.cli_lifecycle import CliPathInvalidError
 from lib.config.repository import SystemSettingRepository
 from lib.db import get_async_session
 from server.agent_runtime.driver import ApprovalRequest, DriverRegistry
@@ -156,15 +156,15 @@ async def test_embedded_agent_cannot_manage_agent_access(
 
 
 @pytest.mark.asyncio
-async def test_unsafe_fallback_cli_path_during_probe_is_422_not_500(agent_config_app, agent_config_client) -> None:
-    class UnsafeProbeDriver(FakeEngineDriver):
+async def test_invalid_fallback_cli_path_during_probe_is_422_not_500(agent_config_app, agent_config_client) -> None:
+    class InvalidProbeDriver(FakeEngineDriver):
         async def probe_auth(self, *args, **kwargs):
-            raise CliPathUnsafeError("Refusing executable inside project directory")
+            raise CliPathInvalidError("CLI path must be absolute")
 
         async def start_oauth_login(self, *args, **kwargs):
-            raise CliPathUnsafeError("Refusing executable inside project directory")
+            raise CliPathInvalidError("CLI path must be absolute")
 
-    registry = DriverRegistry({"claude_code": UnsafeProbeDriver(engine_kind="claude_code")})
+    registry = DriverRegistry({"claude_code": InvalidProbeDriver(engine_kind="claude_code")})
     agent_config_app.dependency_overrides[agent_config.get_driver_registry] = lambda: registry
 
     probe = await agent_config_client.get("/api/v1/agent/oauth/probe")
@@ -677,10 +677,12 @@ async def _assert_probe_spec(spec, source, model):
     assert spec.model == model
     assert spec.reasoning_effort == "high"
     assert spec.explicit_cli_path == sys.executable
-    assert spec.role == "review"
+    assert spec.role == "probe"
     assert spec.permission_mode == "approval-required"
     assert spec.max_turns == 1
-    assert not spec.allow_review_tools
+    assert not spec.mcp_servers
+    assert spec.mcp_url is None
+    assert spec.mcp_bearer_token is None
     assert spec.env_overrides["ARCREEL_API_TOKEN"] == ""
     request = ApprovalRequest(approval_id="a", session_id=spec.session_id, category="command", tool_name="shell")
     assert (await spec.on_approval(request)).decision == "deny"
@@ -703,7 +705,7 @@ async def _stream_reply(ctx):
     ctx.emit({"type": "result", "subtype": "success", "result": "Still here!"})
 
 
-@pytest.mark.parametrize(("engine", "source"), [("claude_code", "oauth"), ("acp", "local_acp")])
+@pytest.mark.parametrize(("engine", "source"), [("claude_code", "oauth"), ("codex", "oauth"), ("acp", "local_acp")])
 async def test_direct_stream_only_emits_assistant_body_once(agent_config_app, agent_config_client, engine, source):
     driver = FakeEngineDriver(engine_kind=engine, turn_handler=_stream_reply, before_start=_check_isolation)
     url = await _direct_test_url(agent_config_app, agent_config_client, driver)

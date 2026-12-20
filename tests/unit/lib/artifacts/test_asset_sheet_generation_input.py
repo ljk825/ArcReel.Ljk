@@ -137,6 +137,26 @@ class TestAssetSheetReferences:
         assert all(ref.claim is None for ref in result.references)
         assert result.canvas_ratio == "native"
 
+    def test_per_request_override_accepts_unregistered_reference_prompt_and_seed(self, tmp_path):
+        fixture = _Fixture(tmp_path)
+        fixture.write_image("characters/refs/extra.png")
+
+        result = asset_sheet_input(
+            fixture.project,
+            asset_type="character",
+            name="张三",
+            observation=fixture.observation(),
+            prompt_override="单次覆盖的角色描述",
+            reference_images=("characters/refs/extra.png",),
+            seed=42,
+        )
+
+        assert not result.gaps, result
+        assert result.semantics.seed == 42
+        assert result.canvas_ratio == "native"
+        assert ("characters/refs/extra.png", "source", "override_reference") in _references(result)
+        assert "单次覆盖的角色描述" in result.render(max_reference_images=None, model="m").prompt
+
 
 _ASSET_GAP_CASES: list[tuple[str, Callable[[_Fixture], object], str, str, list[InputGap]]] = [
     (
@@ -208,7 +228,7 @@ class TestDerivativeSheet:
         assert reference.claim == ArtifactInputClaim(
             key=ArtifactKey.asset_sheet("character", "张三"), artifact_path=_OWNER_SHEET
         )
-        assert result.canvas_ratio == "16:9"
+        assert result.canvas_ratio == "native"
         assert "换上劲装" in result.render(max_reference_images=None, model="m").prompt
 
     @pytest.mark.parametrize(

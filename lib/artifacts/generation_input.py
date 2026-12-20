@@ -99,6 +99,9 @@ class ObservedFile:
 class InputObservation(Protocol):
     """生成输入读项目现状的唯一 seam。"""
 
+    @property
+    def project_dir(self) -> Path: ...
+
     def observe(self, artifact_path: str) -> ObservedFile | None:
         """文件在场且路径安全时返回观测结果，否则返回 ``None``。"""
         ...
@@ -115,7 +118,7 @@ class ManifestInputObservation:
     """
 
     def __init__(self, project_dir: Path, manifest: ArtifactManifestAdapter) -> None:
-        self._project_dir = project_dir
+        self.project_dir = project_dir
         self._manifest = manifest
         self._entries: Mapping[ArtifactKey, ArtifactManifestEntry] | None = None
 
@@ -125,7 +128,7 @@ class ManifestInputObservation:
             return None
         return ObservedFile(
             artifact_path=observation.artifact_path,
-            path=self._project_dir.joinpath(*Path(observation.artifact_path).parts),
+            path=self.project_dir.joinpath(*Path(observation.artifact_path).parts),
         )
 
     def registered(self, key: ArtifactKey) -> ArtifactManifestEntry | None:
@@ -141,10 +144,10 @@ class ManifestInputObservation:
         parts = [part for part in raw.split("/") if part]
         if not parts or any(part in (".", "..") for part in parts):
             return None
-        candidate = self._project_dir.joinpath(*parts)
+        candidate = self.project_dir.joinpath(*parts)
         try:
             resolved = candidate.resolve(strict=False)
-            resolved.relative_to(self._project_dir)
+            resolved.relative_to(self.project_dir)
         except (OSError, ValueError):
             return None
         if not resolved.is_file():
@@ -407,6 +410,7 @@ def storyboard_image_input(
     # 的优先级保留最关键参考，避免整镜因剧本列了次要群演/陈设而直接拒绝。
     assembly.limit_references(project.get("storyboard_reference_limit"))
 
+    assembly.add_composition(item)
     return StoryboardImageInput(
         semantics=StoryboardImageSemantics(
             resource_id=resource_id,
@@ -464,6 +468,7 @@ def grid_references(
             for name in _reference_names(item, field):
                 assembly.add_sheet(catalog, asset_type, name)
 
+        assembly.add_composition(item)
     return GridReferences(references=tuple(assembly.references), gaps=tuple(assembly.gaps))
 
 
@@ -576,9 +581,7 @@ def _asset_sheet_canvas_ratio(asset: Mapping[str, Any], asset_type: str) -> str:
     explicit = asset.get("aspect_ratio")
     if isinstance(explicit, str) and explicit.strip():
         return explicit.strip()
-    if asset_type in ASSET_SHEET_CANVAS_RATIO_BY_TYPE:
-        return ASSET_NATIVE_CANVAS_RATIO
-    return ASSET_SHEET_CANVAS_RATIO
+    return ASSET_NATIVE_CANVAS_RATIO
 
 
 def asset_sheet_input(
@@ -824,6 +827,18 @@ class _Assembly:
                 )
         for original in _declared_originals(entry.asset, "reference_images"):
             self.add_original("product", name, original)
+
+    def add_composition(self, item: Mapping[str, Any]) -> None:
+        from lib.material.materials import get_project_material
+
+        for material_id in item.get("extra_reference_materials") or ():
+            try:
+                material = get_project_material(self._observation.project_dir, material_id)
+            except FileNotFoundError as exc:
+                raise ValueError("missing composition reference") from exc
+            if material.media_type != "image":
+                raise ValueError("expected composition reference image")
+            self.add_original("material", material_id, material.relative_path)
 
     def add_original(self, asset_type: str, name: str, original: str) -> None:
         """资产图的一张原图：声明了却读不到即缺口。"""
