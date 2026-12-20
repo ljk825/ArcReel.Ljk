@@ -24,6 +24,10 @@ from lib.prompts.reference_image_numbering import (
 
 
 def _asset_prompt(asset_type: str, name: str, description: str, style: str = "", style_description: str = "") -> str:
+    layout_required = not (
+        "【标准角色三视图】" in str(description or "")
+        or "【标准道具三视图】" in str(description or "")
+    )
     return builtin_templates.render(
         "asset/sheet",
         asset_type=asset_type,
@@ -31,6 +35,7 @@ def _asset_prompt(asset_type: str, name: str, description: str, style: str = "",
         description=description,
         style=normalize_style_value(style),
         style_description=normalize_style_value(style_description),
+        layout_required=layout_required,
     )
 
 

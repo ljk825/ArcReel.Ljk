@@ -20,6 +20,7 @@ slots:
   description: 外观描述或相对本体的变化
   style: 项目画风
   style_description: 项目风格描述
+  layout_required: 是否使用默认版式与守卫（描述已包含调度侧硬性版式时跳过）
 protected: false
 ---
 {{ variant("asset/sheet/style", asset_type) }}
@@ -28,8 +29,8 @@ protected: false
 
 {{ description }}
 
-{{ variant("asset/sheet/layout", asset_type) }}
+{% if layout_required %}{{ variant("asset/sheet/layout", asset_type) }}
 
 {{ variant("asset/sheet/guard", asset_type) }}
 
-Avoid: {{ variant("asset/sheet/exclusions", asset_type) }}{{ partial("shared/image_avoid") }}
+{% endif %}Avoid: {{ variant("asset/sheet/exclusions", asset_type) }}{{ partial("shared/image_avoid") }}
