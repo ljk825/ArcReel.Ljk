@@ -75,9 +75,9 @@ DERIVATIVE_OWNER_SHEET_MISSING_CODE = "derivative_owner_sheet_missing"
 
 ASSET_SHEET_CANVAS_RATIO = "16:9"
 ASSET_SHEET_CANVAS_RATIO_BY_TYPE = {
-    "character": "3:4",
+    "character": "16:9",
     "scene": "16:9",
-    "prop": "1:1",
+    "prop": "16:9",
 }
 
 
@@ -568,7 +568,7 @@ def _apply_scene_guard(prompt: str, name: str) -> str:
 
 
 def _asset_sheet_canvas_ratio(asset: Mapping[str, Any], asset_type: str) -> str:
-    """资产图按内容选画布：角色竖版、场景横版、道具方版；条目可显式覆盖。"""
+    """资产图按内容选画布：角色/道具三视图与场景均使用 16:9 横版；条目可显式覆盖。"""
 
     explicit = asset.get("aspect_ratio")
     if isinstance(explicit, str) and explicit.strip():

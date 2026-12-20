@@ -50,7 +50,7 @@ def build_scene_prompt(name: str, description: str, style: str = "", style_descr
 
 
 def build_prop_prompt(name: str, description: str, style: str = "", style_description: str = "") -> str:
-    """道具资产图。"""
+    """道具资产图（三视图 16:9）。"""
     return _asset_prompt("prop", name, description, style, style_description)
 
 
