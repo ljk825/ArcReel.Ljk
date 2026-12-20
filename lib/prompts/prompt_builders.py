@@ -84,6 +84,8 @@ def render_storyboard_image_prompt(
     projected = require_image_prompt(image_prompt)
     normalized_style = normalize_style_value(style)
     normalized_description = normalize_style_value(style_description)
+    if normalized_description == normalized_style:
+        normalized_description = ""
     declaration = reference_images_declaration(references)
 
     return builtin_templates.render(
