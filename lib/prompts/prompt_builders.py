@@ -30,13 +30,17 @@ def _asset_prompt(asset_type: str, name: str, description: str, style: str = "",
         or "【标准角色三视图】" in str(description or "")
         or "【标准道具三视图】" in str(description or "")
     )
+    normalized_style = normalize_style_value(style)
+    normalized_description = normalize_style_value(style_description)
+    if normalized_description == normalized_style:
+        normalized_description = ""
     return builtin_templates.render(
         "asset/sheet",
         asset_type=asset_type,
         name=name,
         description=description,
-        style=normalize_style_value(style),
-        style_description=normalize_style_value(style_description),
+        style=normalized_style,
+        style_description=normalized_description,
         layout_required=layout_required,
     )
 
